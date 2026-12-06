@@ -71,7 +71,7 @@ public:
     std::string get_status_json() const;
     int get_last_error() const { return m_last_error.load(); }
 
-    void render(SDL_Renderer* renderer, FontRenderer* font_renderer, const std::string& font_path, const SDL_Rect& bounds, int screen_w);
+    void render(SDL_Renderer* renderer, FontRenderer* font_renderer, const std::string& font_path, const SDL_Rect& bounds, int screen_w, int content_top = 0);
 };
 
 inline GoogleCalendar g_calendar;

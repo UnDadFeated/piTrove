@@ -70,7 +70,12 @@ private:
     FeedState m_local_feed, m_global_feed;
     std::vector<std::string> m_feed_blacklist;
     std::string m_feed_timezone;
-    std::string execute_http_get(const std::string& url, FeedState& feed, bool& unchanged, uint64_t generation);
+    std::string m_geocode_zip;
+    std::string m_geocode_location;
+    std::string m_local_location; // Protected by m_items_mtx
+    std::string execute_http_get(const std::string& url, FeedState& feed, bool& unchanged,
+                                 long& out_http_code, uint64_t generation);
+    std::string geocode_us_zip(const std::string& zip5);
     std::vector<NewsItem> parse_rss(const std::string& xml_data, const std::string& timezone,
                                     const std::vector<std::string>& blacklist);
 

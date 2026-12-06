@@ -120,6 +120,8 @@ static void test_http(){
  check(handle_http(store,"POST","/api/chores/tasks/delete",cross,"2026-11-17","UTC").status==403,"cross-origin form deleted a chore");
  check(state.body.find("\"revision\":1")!=std::string::npos,"HTTP snapshot missing initial revision");
  check(call("/api/chores/tasks/save","id=1&person_id=1&title=Stale&repeat=daily&all_day=1&revision=99").status==409,"stale revision was accepted");
+ check(call("/api/chores/tasks/save","id=1&person_id=1&title=NegRev&repeat=daily&all_day=1&revision=-1").status==400,"negative revision was not rejected with 400");
+ check(call("/api/chores/tasks/save","id=-5&person_id=1&title=NegId&repeat=daily&all_day=1").status==400,"negative id was not rejected with 400");
  check(call("/api/chores/tasks/save","id=1&person_id=1&title=Feed%20cat%20now&repeat=daily&all_day=1&revision=1").status==200,"matching revision edit failed");
  auto rev2=handle_http(store,"GET","/api/chores","","2026-11-17","America/Los_Angeles");
  check(rev2.status==200&&rev2.body.find("\"revision\":2")!=std::string::npos,"revision did not increment");

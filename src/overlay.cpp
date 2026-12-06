@@ -16,8 +16,7 @@
 #include <format>
 
 
-// Cached clock texture to avoid re-rendering every frame
-static std::string g_last_clock_text;
+// Diagnostics and error-console caches (render-thread owned)
 
 
 OverlayManager::OverlayManager(Renderer* renderer)
@@ -113,35 +112,42 @@ void OverlayManager::draw_text_with_outline(int x, int y, FontHandle& font, cons
     font_renderer->draw_text(x, y, font, text, color.r, color.g, color.b, color.a);
 }
 
-void OverlayManager::get_adaptive_colors(const ImageData* img, int x, int y, GpuColor& text_col, GpuColor& shadow_col, bool adaptive) {
+void OverlayManager::get_adaptive_colors(const ImageData* img, int x, int y, GpuColor& text_col, GpuColor& shadow_col, bool adaptive, const SDL_Rect* viewport) {
     if (!adaptive || !img || img->width <= 0 || img->height <= 0) {
         text_col = {255, 255, 255, 255};
         shadow_col = {0, 0, 0, 200};
         return;
     }
 
-    int sw = g_renderer.screen_w;
-    int sh = g_renderer.screen_h;
-    if (sw <= 0 || sh <= 0) {
+    int ax = 0, ay = 0;
+    int aw = renderer ? renderer->screen_w : g_renderer.screen_w;
+    int ah = renderer ? renderer->screen_h : g_renderer.screen_h;
+    if (viewport && viewport->w > 0 && viewport->h > 0) {
+        ax = viewport->x;
+        ay = viewport->y;
+        aw = viewport->w;
+        ah = viewport->h;
+    }
+    if (aw <= 0 || ah <= 0) {
         text_col = {255, 255, 255, 255};
         shadow_col = {0, 0, 0, 200};
         return;
     }
 
-    // Map screen x, y to image fit rectangle
+    // Map screen x, y to image fit rectangle within active viewport
     SDL_Rect fit_rect;
     float aspect_img = (float)img->width / img->height;
-    float aspect_screen = (float)sw / sh;
-    if (aspect_img > aspect_screen) {
-        fit_rect.w = sw;
-        fit_rect.h = (int)(sw / aspect_img);
-        fit_rect.x = 0;
-        fit_rect.y = (sh - fit_rect.h) / 2;
+    float aspect_area = (float)aw / ah;
+    if (aspect_img > aspect_area) {
+        fit_rect.w = aw;
+        fit_rect.h = std::max(1, (int)(aw / aspect_img));
+        fit_rect.x = ax;
+        fit_rect.y = ay + (ah - fit_rect.h) / 2;
     } else {
-        fit_rect.h = sh;
-        fit_rect.w = (int)(sh * aspect_img);
-        fit_rect.x = (sw - fit_rect.w) / 2;
-        fit_rect.y = 0;
+        fit_rect.h = ah;
+        fit_rect.w = std::max(1, (int)(ah * aspect_img));
+        fit_rect.x = ax + (aw - fit_rect.w) / 2;
+        fit_rect.y = ay;
     }
 
     if (x < fit_rect.x || x >= fit_rect.x + fit_rect.w || y < fit_rect.y || y >= fit_rect.y + fit_rect.h) {
@@ -243,10 +249,12 @@ void OverlayManager::draw_all(int current_idx, int total_items, const MediaItem*
     bool adaptive_text_enabled = false;
     bool has_matting = false;
     bool progress_bar_enabled = false;
+    std::string tz_name = "UTC";
     InfopanelOptions panel_options;
 
     {
         std::shared_lock lock(g_config_mtx);
+        tz_name = g_cfg.timezone;
         date_enabled = g_cfg.date_overlay_enabled;
         date_text = g_cfg.date_text;
         date_x = g_cfg.date_x;
@@ -293,10 +301,11 @@ void OverlayManager::draw_all(int current_idx, int total_items, const MediaItem*
                          g_cfg.matting_size, g_cfg.display_offset_x, g_cfg.display_offset_y};
     }
 
+    const SDL_Rect active_vp{vx, vy, vw, vh};
     auto draw_contrast_text = [&](int x, int y, FontHandle& font, const std::string& text, GpuColor def_col, const ImageData* img) {
         GpuColor txt_c = def_col;
         GpuColor shd_c = {0, 0, 0, 200};
-        get_adaptive_colors(img, x, y, txt_c, shd_c, adaptive_text_enabled);
+        get_adaptive_colors(img, x, y, txt_c, shd_c, adaptive_text_enabled, &active_vp);
         
         if (adaptive_text_enabled) {
             draw_text_with_outline(x, y, font, text, txt_c, shd_c);
@@ -308,11 +317,17 @@ void OverlayManager::draw_all(int current_idx, int total_items, const MediaItem*
     // Overall image ref for global elements
     // 1. Date Overlay
     if (date_enabled) {
-        char datebuf[64];
         time_t now = time(nullptr);
-        struct tm tm_buf;
-        struct tm* tm_info = localtime_r(&now, &tm_buf);
-        if (tm_info && strftime(datebuf, sizeof(datebuf), date_text.c_str(), tm_info) != 0) {
+        std::string datebuf = format_epoch_tz(now, tz_name, date_text);
+        if (datebuf.empty()) {
+            char fallback[64];
+            struct tm tm_buf{};
+            if (struct tm* tm_info = localtime_r(&now, &tm_buf);
+                tm_info && strftime(fallback, sizeof(fallback), date_text.c_str(), tm_info) != 0) {
+                datebuf = fallback;
+            }
+        }
+        if (!datebuf.empty()) {
             int dx = vx + pad + (int)((vw - pad * 2) * date_x);
             int dy = vy + pad + (int)((vh - pad * 2) * date_y);
             const auto font_owner = font_renderer->load_font(overlay_font->path, date_size);
@@ -392,7 +407,7 @@ void OverlayManager::draw_all(int current_idx, int total_items, const MediaItem*
         int tw = 0, th = 0;
         font_renderer->measure(font, tbuf, tw, th);
         int tx = vx + vw - tw - (int)round(12.0 * sw / 1920.0);
-        int ty = has_matting ? (int)round(((double)(g_renderer.scale_px(panel_options.matting_size)) * 0.5) + 10.0) : (int)round(20.0 * sw / 1920.0);
+        int ty = vy + (int)round(12.0 * sh / 1080.0);
 
         if (is_video && !video_remaining.empty()) {
             font_renderer->draw_text(tx + 2, ty + 2, font, video_remaining, 0, 0, 0, 180);
@@ -404,12 +419,17 @@ void OverlayManager::draw_all(int current_idx, int total_items, const MediaItem*
 
     // 5. Clock Overlay
     if (clock_enabled) {
-        char clkbuf[16];
         time_t now = time(nullptr);
-        struct tm tm_buf_clk;
-        struct tm* tmi = localtime_r(&now, &tm_buf_clk);
-        if (tmi) {
-            strftime(clkbuf, sizeof(clkbuf), clock_24h ? "%H:%M" : "%I:%M %p", tmi);
+        std::string clkbuf = format_epoch_tz(now, tz_name, clock_24h ? "%H:%M" : "%I:%M %p");
+        if (clkbuf.empty()) {
+            char fallback[16];
+            struct tm tm_buf_clk{};
+            if (struct tm* tmi = localtime_r(&now, &tm_buf_clk);
+                tmi && strftime(fallback, sizeof(fallback), clock_24h ? "%H:%M" : "%I:%M %p", tmi) != 0) {
+                clkbuf = fallback;
+            }
+        }
+        if (!clkbuf.empty()) {
             const auto font_owner = font_renderer->load_font(overlay_font->path, clock_size);
             FontHandle& font = *font_owner;
             int clkw, clkh;
@@ -420,39 +440,45 @@ void OverlayManager::draw_all(int current_idx, int total_items, const MediaItem*
         }
     }
 
-    // 6. Diagnostics phosphor telemetry HUD
+    // 6. Diagnostics phosphor telemetry HUD (throttled to 1 Hz to avoid per-frame sysfs/FS I/O)
     if (diagnostics_hud_enabled) {
-        float soc_temp = 0.0f;
-        {
-            std::ifstream temp_file("/sys/class/thermal/thermal_zone0/temp");
-            if (temp_file.is_open()) {
-                long long val;
-                if (temp_file >> val) {
-                    soc_temp = (float)val / 1000.0f;
+        static Uint64 last_hud_sample = 0;
+        static float cached_soc_temp = 0.0f;
+        static std::uintmax_t cached_db_size_kb = 0;
+        const Uint64 hud_now = SDL_GetTicks();
+        if (last_hud_sample == 0 || hud_now - last_hud_sample >= 1000) {
+            last_hud_sample = hud_now;
+            float sampled_temp = 0.0f;
+            {
+                std::ifstream temp_file("/sys/class/thermal/thermal_zone0/temp");
+                long long val = 0;
+                if (temp_file && (temp_file >> val)) {
+                    sampled_temp = (float)val / 1000.0f;
                 }
             }
-        }
+            cached_soc_temp = sampled_temp;
+            if (cached_soc_temp > 80.0f) {
+                trigger_error(501); // E501: SYSTEM_OVERHEATING
+            } else if (g_active_error_code.load() == 501) {
+                clear_error(501);
+            }
 
-        if (soc_temp > 80.0f) {
-            trigger_error(501); // E501: SYSTEM_OVERHEATING
-        } else {
-            clear_error(501);
-        }
-
-        std::uintmax_t db_size_kb = 0;
-        {
             std::string db_dir = "/app/cache";
             {
                 std::shared_lock lock(g_config_mtx);
                 db_dir = g_cfg.cache_dir;
             }
-            std::string path = db_dir + "/cache.db";
-            if (std::filesystem::exists(path)) {
-                try {
-                    db_size_kb = std::filesystem::file_size(path) / 1024;
-                } catch(...) {}
+            std::error_code fs_ec;
+            const std::string path = db_dir + "/cache.db";
+            if (std::filesystem::exists(path, fs_ec) && !fs_ec) {
+                const auto sz = std::filesystem::file_size(path, fs_ec);
+                if (!fs_ec) cached_db_size_kb = sz / 1024;
+            } else {
+                cached_db_size_kb = 0;
             }
         }
+        float soc_temp = cached_soc_temp;
+        std::uintmax_t db_size_kb = cached_db_size_kb;
 
         std::string res_str = "N/A";
         if (item) {
@@ -542,17 +568,26 @@ void OverlayManager::draw_all(int current_idx, int total_items, const MediaItem*
         if (auto date = get_item_date(*item)) {
             auto [y, m, d] = *date;
             time_t now_t = time(nullptr);
-            struct tm tm_now;
-            struct tm* tmi = localtime_r(&now_t, &tm_now);
-            if (tmi) {
+            int cur_y = 0, cur_m = 0, cur_d = 0;
+            const std::string ymd = format_epoch_tz(now_t, tz_name, "%Y-%m-%d");
+            bool have_today = (std::sscanf(ymd.c_str(), "%d-%d-%d", &cur_y, &cur_m, &cur_d) == 3);
+            if (!have_today) {
+                struct tm tm_now{};
+                if (struct tm* tmi = localtime_r(&now_t, &tm_now)) {
+                    cur_y = tmi->tm_year + 1900;
+                    cur_m = tmi->tm_mon + 1;
+                    cur_d = tmi->tm_mday;
+                    have_today = true;
+                }
+            }
+            if (have_today) {
                 using namespace std::chrono;
-                // Compare repeating calendar dates on a leap-year calendar.
-                auto today = year{2000}/month{static_cast<unsigned>(tmi->tm_mon + 1)}/day{static_cast<unsigned>(tmi->tm_mday)};
+                auto today = year{2000}/month{static_cast<unsigned>(cur_m)}/day{static_cast<unsigned>(cur_d)};
                 auto photo = year{2000}/month{static_cast<unsigned>(m)}/day{static_cast<unsigned>(d)};
                 if (today.ok() && photo.ok()) {
                     const auto distance = abs(sys_days{today} - sys_days{photo}).count();
                     const auto diff_days = std::min(distance, 366 - distance);
-                    anniversary_years = tmi->tm_year + 1900 - y;
+                    anniversary_years = cur_y - y;
                     show_ribbon = diff_days <= on_this_day_range && anniversary_years > 0;
                 }
             }
@@ -560,13 +595,13 @@ void OverlayManager::draw_all(int current_idx, int total_items, const MediaItem*
     }
 
     if (show_ribbon) {
-        std::string ribbon_text = std::format("★ {} {}", anniversary_years, anniversary_years == 1 ? " YEAR AGO TODAY" : " YEARS AGO TODAY");
+        std::string ribbon_text = std::format("★ {} {}", anniversary_years, anniversary_years == 1 ? "YEAR AGO TODAY" : "YEARS AGO TODAY");
         const auto font_owner = font_renderer->load_font(overlay_font->path, 22);
         FontHandle& font = *font_owner;
         int tw, th;
         font_renderer->measure(font, ribbon_text, tw, th);
-        int rx = (sw - tw) / 2;
-        int ry = pad + 15;
+        int rx = vx + (vw - tw) / 2;
+        int ry = vy + pad + 15;
 
         SDL_Rect ribbon_bg = { rx - 20, ry - 6, tw + 40, th + 12 };
         SDL_SetRenderDrawBlendMode(renderer->sdl_renderer, SDL_BLENDMODE_BLEND);
@@ -593,13 +628,20 @@ void OverlayManager::draw_all(int current_idx, int total_items, const MediaItem*
 
         std::string code_str = std::format("E{}", code_num);
 
-        std::string title = "OFFLINE_MODE";
-        std::string desc = "No network connection detected. Showing cached media library.";
-        std::string rec = "Check your network connection or configure media paths in piTrove config.";
-
-        if (g_cache) {
-            g_cache->get_error_details(code_str, title, desc, rec);
+        static int cached_err_code = -1;
+        static std::string cached_title, cached_desc, cached_rec;
+        if (cached_err_code != code_num) {
+            cached_title = "OFFLINE_MODE";
+            cached_desc = "No network connection detected. Showing cached media library.";
+            cached_rec = "Check your network connection or configure media paths in piTrove config.";
+            if (g_cache) {
+                g_cache->get_error_details(code_str, cached_title, cached_desc, cached_rec);
+            }
+            cached_err_code = code_num;
         }
+        const std::string& title = cached_title;
+        const std::string& desc = cached_desc;
+        const std::string& rec = cached_rec;
 
         const auto header_font_owner = font_renderer->load_font(overlay_font->path, 18);
         FontHandle& header_font = *header_font_owner;
@@ -620,8 +662,8 @@ void OverlayManager::draw_all(int current_idx, int total_items, const MediaItem*
         int max_w = std::max({hw, dw, rw});
         int total_h = hh + dh + rh + 16;
 
-        int rx = (sw - max_w) / 2;
-        int ry = sh - total_h - 60; // Placed neatly in the lower section
+        int rx = vx + (vw - max_w) / 2;
+        int ry = vy + vh - total_h - 40; // Placed inside media viewport above news ticker
 
         SDL_Rect r_bg = { rx - 30, ry - 15, max_w + 60, total_h + 30 };
         SDL_SetRenderDrawBlendMode(renderer->sdl_renderer, SDL_BLENDMODE_BLEND);
@@ -770,6 +812,17 @@ void OverlayManager::draw_popup_menu() {
     // Now, render settings rows. Let's arrange them neatly in a layout:
     int start_y = menu_y + 55;
     int row_h = 32;
+
+    // Highlight active keyboard-selected row (maps menu_selected 0..4 to rows 0,1,2,5,7)
+    static const int sel_row_map[5] = {0, 1, 2, 5, 7};
+    if (menu_selected >= 0 && menu_selected < 5) {
+        const int hl_y = start_y + sel_row_map[menu_selected] * row_h - 2;
+        SDL_FRect hl = { (float)(menu_x + 12), (float)hl_y, (float)(menu_w - 24), 30.0f };
+        SDL_SetRenderDrawColor(renderer->sdl_renderer, 56, 189, 248, 35);
+        SDL_RenderFillRect(renderer->sdl_renderer, &hl);
+        SDL_SetRenderDrawColor(renderer->sdl_renderer, 56, 189, 248, 120);
+        SDL_RenderRect(renderer->sdl_renderer, &hl);
+    }
 
     // Row 0: Play / Pause
     {
@@ -1095,25 +1148,32 @@ void OverlayManager::draw_pin_keypad() {
 
     // Title
     std::string title = locked ? "Dashboard Locked" : "Enter PIN";
-    font_renderer->draw_text(mx + (modal_w - (int)title.length() * 12) / 2, my + 20, title_font, title, 230, 230, 230, 255);
+    int title_w = 0, title_h = 0;
+    font_renderer->measure(title_font, title, title_w, title_h);
+    font_renderer->draw_text(mx + (modal_w - title_w) / 2, my + 20, title_font, title, 230, 230, 230, 255);
 
     if (locked) {
         int remaining = (int)((pin_locked_until - now) / 1000);
         std::string lock_msg = std::format("Locked for {}s", remaining);
-        font_renderer->draw_text(mx + (modal_w - (int)lock_msg.length() * 10) / 2, my + 55, body_font, lock_msg, 255, 180, 80, 255);
+        int lw = 0, lh = 0;
+        font_renderer->measure(body_font, lock_msg, lw, lh);
+        font_renderer->draw_text(mx + (modal_w - lw) / 2, my + 55, body_font, lock_msg, 255, 180, 80, 255);
         std::string hint = "Too many failed attempts";
-        font_renderer->draw_text(mx + (modal_w - (int)hint.length() * 8) / 2, my + 80, body_font, hint, 180, 180, 180, 255);
+        int hw = 0, hh = 0;
+        font_renderer->measure(body_font, hint, hw, hh);
+        font_renderer->draw_text(mx + (modal_w - hw) / 2, my + 80, body_font, hint, 180, 180, 180, 255);
         return;
     }
 
-    // Draw 4 PIN dots (filled rectangles)
-    int dot_size = 16;
-    int dot_gap = 12;
-    int dots_total_w = 4 * dot_size + 3 * dot_gap;
+    // Draw PIN dots (at least 4 slots, expanding up to 12 for longer PINs)
+    const int dot_count = std::clamp(std::max(4, (int)pin_input.length()), 4, 12);
+    int dot_size = dot_count > 8 ? 12 : 16;
+    int dot_gap = dot_count > 8 ? 8 : 12;
+    int dots_total_w = dot_count * dot_size + (dot_count - 1) * dot_gap;
     int dot_start_x = mx + (modal_w - dots_total_w) / 2;
     int dot_y = my + 55;
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < dot_count; i++) {
         SDL_FRect dot = {(float)(dot_start_x + i * (dot_size + dot_gap)), (float)dot_y, (float)dot_size, (float)dot_size};
         bool filled = (i < (int)pin_input.length());
         if (filled) {
@@ -1160,15 +1220,18 @@ void OverlayManager::draw_pin_keypad() {
 
         // Center the key label
         std::string label = keys[i];
-        int tw = (int)label.length() * 14;
-        font_renderer->draw_text(bx + (key_size - tw) / 2, by + 16, title_font, label, 220, 220, 230, 255);
+        int tw = 0, th = 0;
+        font_renderer->measure(title_font, label, tw, th);
+        font_renderer->draw_text(bx + (key_size - tw) / 2, by + (key_size - th) / 2, title_font, label, 220, 220, 230, 255);
     }
 
     // Error / attempt count message
     if (pin_attempts > 0) {
         int remaining = 3 - pin_attempts;
         std::string err = std::format("Wrong PIN ({} left)", remaining);
-        font_renderer->draw_text(mx + (modal_w - (int)err.length() * 9) / 2, my + modal_h - 40, body_font, err, 255, 120, 120, 255);
+        int ew = 0, eh = 0;
+        font_renderer->measure(body_font, err, ew, eh);
+        font_renderer->draw_text(mx + (modal_w - ew) / 2, my + modal_h - 40, body_font, err, 255, 120, 120, 255);
     }
 }
 
@@ -1188,15 +1251,17 @@ bool OverlayManager::handle_touch_click(float x, float y) {
 
     // Check PIN keypad clicks first
     if (pin_active) {
-        Uint64 now = SDL_GetTicks();
-        if (pin_locked_until > now) return true; // Still locked
-
-        int sw = g_renderer.screen_w;
-        int sh = g_renderer.screen_h;
         int modal_w = 320;
         int modal_h = 420;
         int mx = (sw - modal_w) / 2;
         int my = (sh - modal_h) / 2;
+        if (x < mx || x > mx + modal_w || y < my || y > my + modal_h) {
+            pin_active = false;
+            pin_input.clear();
+            return true;
+        }
+        Uint64 now = SDL_GetTicks();
+        if (pin_locked_until > now) return true; // Still locked
         int key_size = 64;
         int key_gap = 10;
         int keypad_w = 3 * key_size + 2 * key_gap;
@@ -1216,7 +1281,7 @@ bool OverlayManager::handle_touch_click(float x, float y) {
                     return true;
                 } else if (i == 11) {
                     // OK - validate PIN
-                    if ((int)pin_input.length() < 4) return true;
+                    if (pin_input.empty()) return true;
                     if (check_pin(pin_input)) {
                         pin_active = false;
                         pin_input.clear();
@@ -1237,8 +1302,8 @@ bool OverlayManager::handle_touch_click(float x, float y) {
                     }
                     return true;
                 } else {
-                    // Digit 0-9
-                    if ((int)pin_input.length() < 4) {
+                    // Digit 0-9 (allow up to 16 digits for custom PIN lengths)
+                    if ((int)pin_input.length() < 16) {
                         if (i == 10) pin_input += '0';
                         else pin_input += ('1' + i);
                     }
@@ -1291,9 +1356,7 @@ bool OverlayManager::handle_touch_click(float x, float y) {
         return true;
     }
 
-    if (!menu_active) return false;
-
-    // 1. Keyboard Clicks
+    // 1. Keyboard Clicks (handle before !menu_active so keyboard can never strand on screen)
     if (keyboard_active) {
         int kb_w = 340;
         int kb_h = 380;
@@ -1363,7 +1426,7 @@ bool OverlayManager::handle_touch_click(float x, float y) {
                         }
                         if (saved) {
                             g_config_changed.store(true);
-                            g_logger.info("TOUCH_INPUT: Set video volume to {}%%.", val);
+                            g_logger.info("TOUCH_INPUT: Set video volume to {}%.", val);
                         }
                     }
                     keyboard_active = false;
@@ -1388,6 +1451,8 @@ bool OverlayManager::handle_touch_click(float x, float y) {
         }
         return true;
     }
+
+    if (!menu_active) return false;
 
     // 2. Menu Clicks
     int menu_w = 520;
@@ -1556,11 +1621,15 @@ bool OverlayManager::handle_touch_click(float x, float y) {
     int r7_y = start_y + 7 * row_h + 4;
     if (x >= menu_x + 24 && x <= menu_x + 496 && y >= r7_y && y <= r7_y + 30) {
         menu_active = false;
+        keyboard_active = false;
+        keyboard_input.clear();
         return true;
     }
 
     if (x < menu_x || x > menu_x + menu_w || y < menu_y || y > menu_y + menu_h) {
         menu_active = false;
+        keyboard_active = false;
+        keyboard_input.clear();
         return true;
     }
 

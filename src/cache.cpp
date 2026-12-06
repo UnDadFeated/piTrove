@@ -160,18 +160,26 @@ bool CacheManager::open(const std::string& dir) {
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(path) DO UPDATE SET "
         "type=excluded.type, w=excluded.w, h=excluded.h, exif=excluded.exif, "
-        "duration=excluded.duration, framerate=excluded.framerate, bad=excluded.bad, "
-        "last_shown=MAX(cache.last_shown, excluded.last_shown), "
+        "duration=excluded.duration, framerate=excluded.framerate, "
+        "bad=CASE WHEN excluded.bad!=0 THEN 1 "
+        "         WHEN excluded.timestamp!=0 AND cache.timestamp!=0 AND cache.timestamp!=excluded.timestamp THEN 0 "
+        "         ELSE cache.bad END, "
+        "last_shown=MAX(COALESCE(cache.last_shown, 0), excluded.last_shown), "
         "timestamp=CASE WHEN excluded.timestamp=0 THEN cache.timestamp ELSE excluded.timestamp END, "
         "is_camera=excluded.is_camera, creation_time=excluded.creation_time, "
-        "preprocessed=excluded.preprocessed, lat=excluded.lat, lon=excluded.lon, has_gps=excluded.has_gps "
+        "preprocessed=CASE WHEN excluded.bad=0 AND cache.bad=1 AND (excluded.timestamp=0 OR cache.timestamp=0 OR cache.timestamp=excluded.timestamp) "
+        "                  THEN cache.preprocessed ELSE excluded.preprocessed END, "
+        "lat=excluded.lat, lon=excluded.lon, has_gps=excluded.has_gps "
         "WHERE (cache.type, cache.w, cache.h, cache.exif, cache.duration, cache.framerate, cache.bad, "
-        "cache.last_shown, cache.timestamp, cache.is_camera, cache.creation_time, cache.preprocessed, "
+        "COALESCE(cache.last_shown, 0), cache.timestamp, cache.is_camera, cache.creation_time, cache.preprocessed, "
         "cache.lat, cache.lon, cache.has_gps) IS NOT "
-        "(excluded.type, excluded.w, excluded.h, excluded.exif, excluded.duration, excluded.framerate, excluded.bad, "
-        "MAX(cache.last_shown, excluded.last_shown), "
+        "(excluded.type, excluded.w, excluded.h, excluded.exif, excluded.duration, excluded.framerate, "
+        "CASE WHEN excluded.bad!=0 THEN 1 WHEN excluded.timestamp!=0 AND cache.timestamp!=0 AND cache.timestamp!=excluded.timestamp THEN 0 ELSE cache.bad END, "
+        "MAX(COALESCE(cache.last_shown, 0), excluded.last_shown), "
         "CASE WHEN excluded.timestamp=0 THEN cache.timestamp ELSE excluded.timestamp END, "
-        "excluded.is_camera, excluded.creation_time, excluded.preprocessed, excluded.lat, excluded.lon, excluded.has_gps)",
+        "excluded.is_camera, excluded.creation_time, "
+        "CASE WHEN excluded.bad=0 AND cache.bad=1 AND (excluded.timestamp=0 OR cache.timestamp=0 OR cache.timestamp=excluded.timestamp) THEN cache.preprocessed ELSE excluded.preprocessed END, "
+        "excluded.lat, excluded.lon, excluded.has_gps)",
         -1, &stmt_upsert, nullptr) != SQLITE_OK) {
     [[unlikely]]
         trigger_error(410); // E410: SQLITE_PREPARE_STMT_FAIL

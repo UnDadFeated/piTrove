@@ -57,11 +57,16 @@ is_allowed_license() {
 while IFS= read -r match; do
   [[ -z "$match" ]] && continue
   file="${match%%:*}"
-  ident="$(printf '%s' "${match#*:}" | sed -nE 's/.*SPDX-License-Identifier:[[:space:]]*([A-Za-z0-9.+-]+).*/\1/p')"
-  if [[ -n "$ident" ]] && ! is_allowed_license "$ident"; then
-    echo "ERROR: Disallowed SPDX license '$ident' in $file" >&2
-    errors=$((errors + 1))
-  fi
+  expr="$(printf '%s' "${match#*:}" | sed -nE 's/.*SPDX-License-Identifier:[[:space:]]*([^*/]+).*/\1/p' | tr '()' '  ')"
+  for tok in $expr; do
+    case "$tok" in
+      AND|OR|WITH) continue ;;
+    esac
+    if ! is_allowed_license "$tok"; then
+      echo "ERROR: Disallowed SPDX license '$tok' in $file" >&2
+      errors=$((errors + 1))
+    fi
+  done
 done < <(grep -RIn "SPDX-License-Identifier:" src/ 2>/dev/null || true)
 
 if (( errors > 0 )); then

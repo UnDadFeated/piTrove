@@ -1,4 +1,5 @@
 #include "news_ticker.h"
+#include "http_protocol.h"
 #include "http_transfer.h"
 #include "config.h"
 #include "config_text.h"
@@ -6,14 +7,16 @@
 #include "util.h"
 #include "error_db.h"
 #include <curl/curl.h>
+#include <nlohmann/json.hpp>
 #include <regex>
 #include <sstream>
 #include <iomanip>
 #include <ctime>
 #include <cmath>
+#include <cctype>
+#include <charconv>
 #include <algorithm>
-
-
+#include <unordered_set>
 
 static void append_utf8(std::string& out, uint32_t cp) {
     if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return;
@@ -93,38 +96,99 @@ static std::string decode_html_entities(const std::string& raw_input) {
     return trim(result);
 }
 
-static std::string url_encode(const std::string& value) {
+static std::string url_encode_query(const std::string& value) {
     std::ostringstream escaped;
     escaped.fill('0');
     escaped << std::hex;
     for (char c : value) {
-        if (isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.' || c == '~') {
+        if (isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.' || c == '~') {
             escaped << c;
         } else if (c == ' ') {
             escaped << '+';
         } else {
-            escaped << '%' << std::setw(2) << ((int)(unsigned char)c);
+            escaped << '%' << std::setw(2) << static_cast<int>(static_cast<unsigned char>(c));
         }
     }
     return escaped.str();
 }
 
-static time_t parse_rfc822_date(const std::string& date_str) {
-    if (date_str.empty()) return time(nullptr);
-    struct tm tm_buf {};
+static std::string extract_us_zip5(const std::string& raw) {
+    const std::string t = trim(raw);
+    if (t.size() == 5 && std::all_of(t.begin(), t.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        return t;
+    }
+    if (t.size() == 10 && t[5] == '-' &&
+        std::all_of(t.begin(), t.begin() + 5, [](unsigned char c) { return std::isdigit(c); }) &&
+        std::all_of(t.begin() + 6, t.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        return t.substr(0, 5);
+    }
+    return {};
+}
+
+static bool has_search_operators(const std::string& q) {
+    return q.find("when:") != std::string::npos ||
+           q.find("site:") != std::string::npos ||
+           q.find("intitle:") != std::string::npos ||
+           q.find("inurl:") != std::string::npos ||
+           q.find('"') != std::string::npos ||
+           q.find(" OR ") != std::string::npos ||
+           q.find(" AND ") != std::string::npos;
+}
+
+static std::string to_lower_ascii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+static time_t parse_rfc822_date(const std::string& raw_date) {
+    const std::string date_str = trim(raw_date);
+    if (date_str.empty()) return 0;
     const char* formats[] = {
-        "%a, %d %b %Y %H:%M:%S %Z",
         "%a, %d %b %Y %H:%M:%S",
-        "%d %b %Y %H:%M:%S %Z",
         "%d %b %Y %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%SZ"
+        "%Y-%m-%dT%H:%M:%S"
     };
     for (const char* fmt : formats) {
-        if (strptime(date_str.c_str(), fmt, &tm_buf) != nullptr) {
-            return timegm(&tm_buf);
+        struct tm tm_buf {};
+        const char* rest = strptime(date_str.c_str(), fmt, &tm_buf);
+        if (!rest) continue;
+        time_t epoch = timegm(&tm_buf);
+        while (*rest == ' ' || *rest == '\t') ++rest;
+        if (*rest == '+' || *rest == '-') {
+            const int sign = (*rest == '+') ? 1 : -1;
+            ++rest;
+            int hh = 0, mm = 0;
+            bool ok = false;
+            if (std::isdigit(static_cast<unsigned char>(rest[0])) &&
+                std::isdigit(static_cast<unsigned char>(rest[1]))) {
+                hh = (rest[0] - '0') * 10 + (rest[1] - '0');
+                const char* mptr = rest + 2;
+                if (*mptr == ':') ++mptr;
+                if (std::isdigit(static_cast<unsigned char>(mptr[0])) &&
+                    std::isdigit(static_cast<unsigned char>(mptr[1]))) {
+                    mm = (mptr[0] - '0') * 10 + (mptr[1] - '0');
+                    ok = (hh <= 14 && mm <= 59);
+                }
+            }
+            if (ok) epoch -= sign * (hh * 3600 + mm * 60);
         }
+        return epoch;
     }
-    return time(nullptr);
+    return 0;
+}
+
+static void deduplicate_items(std::vector<NewsItem>& items) {
+    std::unordered_set<std::string> seen;
+    std::vector<NewsItem> out;
+    out.reserve(items.size());
+    for (auto& item : items) {
+        std::string key = to_lower_ascii(trim(item.title));
+        if (key.empty() || !seen.insert(std::move(key)).second) continue;
+        out.push_back(std::move(item));
+    }
+    items = std::move(out);
 }
 
 NewsTicker::NewsTicker() = default;
@@ -133,17 +197,60 @@ NewsTicker::~NewsTicker() {
     stop();
 }
 
-std::string NewsTicker::execute_http_get(const std::string& url, FeedState& feed, bool& unchanged,
-                                         uint64_t generation) {
-    const auto unavailable = [&]() -> std::string {
-        std::lock_guard fetch(m_fetch_mtx);
-        if (generation == m_fetch_generation && m_allow_io.load()) m_last_error.store(537);
+std::string NewsTicker::geocode_us_zip(const std::string& zip5) {
+    if (zip5.empty() || !m_allow_io.load()) return {};
+    CURL* curl = curl_easy_init();
+    if (!curl) return {};
+    http_transfer::configure_public_https(curl);
+    http_transfer::set_cancel_flag(curl, &m_allow_io);
+    std::string body;
+    http_transfer::TextBuffer response_buffer{&body, 64 * 1024};
+    const std::string url = "https://api.zippopotam.us/us/" + zip5;
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, http_transfer::append_text);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response_buffer);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "piTrove/" VERSION);
+
+    const CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK || http_code != 200 || body.empty()) {
+        g_logger.debug("NEWS: ZIP geocode lookup failed for {} (curl_res={}, http_code={})", zip5, (int)res, http_code);
         return {};
-    };
+    }
+    const auto doc = nlohmann::json::parse(body, nullptr, false);
+    if (!doc.is_object() || !doc.contains("places") || !doc["places"].is_array() || doc["places"].empty()) {
+        return {};
+    }
+    const auto& place = doc["places"][0];
+    if (!place.is_object()) return {};
+    std::string city = place.contains("place name") && place["place name"].is_string()
+        ? trim(place["place name"].get<std::string>()) : "";
+    std::string state = place.contains("state abbreviation") && place["state abbreviation"].is_string()
+        ? trim(place["state abbreviation"].get<std::string>()) : "";
+    if (state.empty() && place.contains("state") && place["state"].is_string()) {
+        state = trim(place["state"].get<std::string>());
+    }
+    if (city.empty()) return {};
+    std::string resolved = state.empty() ? city : (city + ", " + state);
+    g_logger.info("NEWS: Geocoded ZIP {} -> '{}'", zip5, resolved);
+    return resolved;
+}
+
+std::string NewsTicker::execute_http_get(const std::string& url, FeedState& feed, bool& unchanged,
+                                         long& out_http_code, uint64_t generation) {
+    (void)generation;
+    out_http_code = 0;
     if (feed.url != url) feed = {url, 0, {}, 30};
     if (std::chrono::steady_clock::now() < feed.retry_after) return {};
     CURL* curl = curl_easy_init();
-    if (!curl) return unavailable();
+    if (!curl) return {};
 
     http_transfer::configure_public_https(curl);
     http_transfer::set_cancel_flag(curl, &m_allow_io);
@@ -155,6 +262,7 @@ std::string NewsTicker::execute_http_get(const std::string& url, FeedState& feed
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "piTrove/" VERSION);
     curl_easy_setopt(curl, CURLOPT_FILETIME, 1L);
     if (feed.modified > 0) {
@@ -169,6 +277,7 @@ std::string NewsTicker::execute_http_get(const std::string& url, FeedState& feed
     curl_easy_getinfo(curl, CURLINFO_FILETIME_T, &modified);
     curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &delay);
     curl_easy_cleanup(curl);
+    out_http_code = (res == CURLE_OK) ? http_code : 0;
 
     if (res == CURLE_OK && http_code == 429) {
         feed.retry_after = std::chrono::steady_clock::now() +
@@ -181,7 +290,7 @@ std::string NewsTicker::execute_http_get(const std::string& url, FeedState& feed
     }
     if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
         g_logger.warn("NEWS: HTTP GET failed: curl_res={}, http_code={}", (int)res, http_code);
-        return unavailable();
+        return {};
     }
 
     feed.backoff_seconds = 30;
@@ -201,16 +310,12 @@ std::vector<NewsItem> NewsTicker::parse_rss(const std::string& xml_data, const s
     static const std::regex link_regex("<link[^>]*>([\\s\\S]*?)</link>");
     static const std::regex guid_regex("<guid[^>]*>([\\s\\S]*?)</guid>");
 
-
     auto is_blacklisted = [&](const std::string& text) {
         if (text.empty() || blacklist.empty()) return false;
-        std::string lower_text = text;
-        std::transform(lower_text.begin(), lower_text.end(), lower_text.begin(), [](unsigned char c) { return std::tolower(c); });
+        const std::string lower_text = to_lower_ascii(text);
         for (const auto& b : blacklist) {
             if (b.empty()) continue;
-            std::string lower_b = b;
-            std::transform(lower_b.begin(), lower_b.end(), lower_b.begin(), [](unsigned char c) { return std::tolower(c); });
-            if (lower_text.find(lower_b) != std::string::npos) {
+            if (lower_text.find(to_lower_ascii(b)) != std::string::npos) {
                 return true;
             }
         }
@@ -265,7 +370,7 @@ std::vector<NewsItem> NewsTicker::parse_rss(const std::string& xml_data, const s
         item.title = title;
         item.source = source;
         item.published_time = pub_time;
-        item.formatted_time = format_epoch_tz(pub_time, tz, "%I:%M %p");
+        item.formatted_time = (pub_time > 0) ? format_epoch_tz(pub_time, tz, "%I:%M %p") : "";
 
         parsed_items.push_back(std::move(item));
         if (parsed_items.size() >= 30) break;
@@ -295,41 +400,106 @@ void NewsTicker::refresh(bool requested) {
 }
 
 void NewsTicker::fetch_once(uint64_t generation) {
-
     std::string local_q, tz;
     std::vector<std::string> blacklist;
     {
         std::shared_lock lk(g_config_mtx);
-        local_q = g_cfg.news_local_query;
+        local_q = trim(g_cfg.news_local_query);
         tz = g_cfg.timezone;
         blacklist = g_cfg.news_blacklist;
     }
 
-    auto local_feed = m_local_feed;
-    auto global_feed = m_global_feed;
-    if (blacklist != m_feed_blacklist || tz != m_feed_timezone)
-        local_feed.modified = global_feed.modified = 0;
+    FeedState local_feed, global_feed;
+    std::string cached_zip, cached_loc;
+    {
+        std::lock_guard fetch(m_fetch_mtx);
+        local_feed = m_local_feed;
+        global_feed = m_global_feed;
+        cached_zip = m_geocode_zip;
+        cached_loc = m_geocode_location;
+        if (blacklist != m_feed_blacklist || tz != m_feed_timezone) {
+            local_feed.modified = global_feed.modified = 0;
+        }
+    }
 
     time_t now = time(nullptr);
 
-    // 1. Fetch Local News (by zipcode / local area for past 1 week)
-    std::string local_query_with_time = local_q;
-    if (local_query_with_time.find("when:") == std::string::npos) {
-        local_query_with_time += " when:7d";
+    // 1. Resolve ZIP code -> "City, ST" when configured as a US ZIP
+    std::string resolved_location = local_q;
+    std::string next_zip = cached_zip;
+    std::string next_loc = cached_loc;
+    const std::string zip5 = extract_us_zip5(local_q);
+    if (!zip5.empty()) {
+        if (cached_zip == zip5 && !cached_loc.empty()) {
+            resolved_location = cached_loc;
+        } else {
+            const std::string geocoded = geocode_us_zip(zip5);
+            if (!geocoded.empty()) {
+                resolved_location = geocoded;
+                next_zip = zip5;
+                next_loc = geocoded;
+            }
+        }
+    } else {
+        next_zip.clear();
+        next_loc.clear();
     }
-    std::string local_url = "https://news.google.com/rss/search?q=" + url_encode(local_query_with_time) + "&hl=en-US&gl=US&ceid=US:en";
-    g_logger.debug("NEWS: Fetching local headlines");
+
+    // 2. Fetch Local News: prefer Google News geo headlines feed for place names,
+    //    falling back to keyword search only on an empty HTTP 200 geo response
+    //    or when explicit search operators are supplied.
     bool local_unchanged = false, global_unchanged = false;
-    std::string local_xml = local_q.empty() ? "" : execute_http_get(local_url, local_feed, local_unchanged, generation);
-    bool local_fetched = !local_xml.empty();
-    
-    std::vector<NewsItem> raw_local = parse_rss(local_xml, tz, blacklist);
-    
+    long local_http_code = 0, global_http_code = 0;
+    std::string local_xml;
+    std::vector<NewsItem> raw_local;
+    if (!local_q.empty()) {
+        const bool use_geo = !has_search_operators(resolved_location) && extract_us_zip5(resolved_location).empty();
+        if (use_geo) {
+            const std::string geo_url =
+                "https://news.google.com/rss/headlines/section/geo/" +
+                http_protocol::url_encode(resolved_location) +
+                "?hl=en-US&gl=US&ceid=US:en";
+            g_logger.debug("NEWS: Fetching local geo headlines for '{}'", resolved_location);
+            local_xml = execute_http_get(geo_url, local_feed, local_unchanged, local_http_code, generation);
+            raw_local = parse_rss(local_xml, tz, blacklist);
+            // Fall back to search only if geo returned HTTP 200 with zero usable items
+            // (never fall back on 429 or network error).
+            if (local_http_code == 200 && raw_local.empty() && m_allow_io.load()) {
+                const std::string search_q = resolved_location + " when:7d";
+                const std::string search_url =
+                    "https://news.google.com/rss/search?q=" + url_encode_query(search_q) +
+                    "&hl=en-US&gl=US&ceid=US:en";
+                g_logger.debug("NEWS: Geo feed empty for '{}', falling back to search", resolved_location);
+                FeedState fallback_feed;
+                bool fallback_unchanged = false;
+                long fallback_code = 0;
+                std::string fallback_xml = execute_http_get(search_url, fallback_feed, fallback_unchanged, fallback_code, generation);
+                if (!fallback_xml.empty()) {
+                    local_xml = std::move(fallback_xml);
+                    raw_local = parse_rss(local_xml, tz, blacklist);
+                }
+            }
+        } else {
+            std::string local_query_with_time = resolved_location;
+            if (local_query_with_time.find("when:") == std::string::npos) {
+                local_query_with_time += " when:7d";
+            }
+            const std::string local_url =
+                "https://news.google.com/rss/search?q=" + url_encode_query(local_query_with_time) +
+                "&hl=en-US&gl=US&ceid=US:en";
+            g_logger.debug("NEWS: Fetching local search headlines for '{}'", resolved_location);
+            local_xml = execute_http_get(local_url, local_feed, local_unchanged, local_http_code, generation);
+            raw_local = parse_rss(local_xml, tz, blacklist);
+        }
+    }
+    const bool local_fetched = !local_xml.empty();
+    deduplicate_items(raw_local);
+
     std::vector<NewsItem> local_items;
-    time_t one_week_ago = now - (7 * 86400);
-    for (auto& item : raw_local) {
-        if (item.published_time == 0 || item.published_time >= one_week_ago) {
-            local_items.push_back(std::move(item));
+    const time_t one_week_ago = now - (7 * 86400);
+    for (size_t i = 0; i < raw_local.size(); ++i) {
+        if (raw_local[i].published_time == 0 || raw_local[i].published_time >= one_week_ago) {
+            local_items.push_back(raw_local[i]);
         }
     }
     if (local_items.empty()) {
@@ -348,29 +518,28 @@ void NewsTicker::fetch_once(uint64_t generation) {
         }
     }
 
-    // 2. Fetch World News (Google Top Stories for past 6 hours)
-    std::string global_url = "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en";
+    // 3. Fetch World News (Google Top Stories for past 6 hours)
+    const std::string global_url = "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en";
     g_logger.debug("NEWS: Fetching Google top stories");
-    std::string global_xml = execute_http_get(global_url, global_feed, global_unchanged, generation);
+    std::string global_xml = execute_http_get(global_url, global_feed, global_unchanged, global_http_code, generation);
     const bool global_fetched = !global_xml.empty();
     std::vector<NewsItem> raw_global = parse_rss(global_xml, tz, blacklist);
-    
+    deduplicate_items(raw_global);
+
     std::vector<NewsItem> global_items;
-    time_t six_hours_ago = now - (6 * 3600);
-    for (auto& item : raw_global) {
-        if (item.published_time >= six_hours_ago) {
-            global_items.push_back(std::move(item));
+    std::vector<bool> global_used(raw_global.size(), false);
+    const time_t six_hours_ago = now - (6 * 3600);
+    for (size_t i = 0; i < raw_global.size(); ++i) {
+        if (raw_global[i].published_time >= six_hours_ago) {
+            global_items.push_back(raw_global[i]);
+            global_used[i] = true;
         }
     }
     // If fewer than 5 top stories in the exact 6h window, include freshest items from Google top stories
     if (global_items.size() < 5) {
-        for (auto& item : raw_global) {
-            if (item.title.empty()) continue; // Already moved into the fresh list.
-            bool exists = false;
-            for (const auto& gi : global_items) {
-                if (gi.title == item.title) { exists = true; break; }
-            }
-            if (!exists) global_items.push_back(std::move(item));
+        for (size_t i = 0; i < raw_global.size(); ++i) {
+            if (global_used[i]) continue;
+            global_items.push_back(raw_global[i]);
             if (global_items.size() >= 25) break;
         }
     }
@@ -385,23 +554,27 @@ void NewsTicker::fetch_once(uint64_t generation) {
         std::lock_guard fetch(m_fetch_mtx);
         if (generation != m_fetch_generation || !m_allow_io.load()) return;
         std::shared_lock config(g_config_mtx);
-        if (local_q != g_cfg.news_local_query || tz != g_cfg.timezone || blacklist != g_cfg.news_blacklist) return;
+        if (local_q != trim(g_cfg.news_local_query) || tz != g_cfg.timezone || blacklist != g_cfg.news_blacklist) return;
         m_local_feed = local_q.empty() ? FeedState{} : std::move(local_feed);
         m_global_feed = std::move(global_feed);
         m_feed_blacklist = std::move(blacklist);
         m_feed_timezone = tz;
+        m_geocode_zip = std::move(next_zip);
+        m_geocode_location = std::move(next_loc);
         std::unique_lock lk(m_items_mtx);
+        const bool loc_changed = m_local_location != resolved_location;
+        m_local_location = resolved_location;
         const bool local_changed = local_fetched || (local_q.empty() && !m_local_items.empty());
         if (local_changed) m_local_items = std::move(local_items);
         if (global_fetched) m_global_items = std::move(global_items);
-        if (local_changed || global_fetched) ++m_items_generation;
+        if (local_changed || global_fetched || loc_changed) ++m_items_generation;
         const bool local_ok = local_q.empty() || local_fetched || local_unchanged;
         const bool global_ok = global_fetched || global_unchanged;
         m_last_error.store(local_ok && global_ok ? 0 : 537);
         if (!local_fetched && !global_fetched && !local_unchanged && !global_unchanged) return;
         m_last_fetch_time.store(now);
-        g_logger.debug("NEWS: Displaying {} local ({}) and {} global headlines in timezone {}",
-                      m_local_items.size(), local_q, m_global_items.size(), tz);
+        g_logger.info("NEWS: Loaded {} local ('{}') and {} global headlines ({})",
+                      m_local_items.size(), resolved_location, m_global_items.size(), tz);
     }
 }
 
@@ -476,6 +649,7 @@ std::string NewsTicker::get_status_json() const {
     std::ostringstream ss;
     ss << "{\"local_count\":" << m_local_items.size()
        << ",\"global_count\":" << m_global_items.size()
+       << ",\"local_location\":\"" << config_text::escape(m_local_location) << "\""
        << ",\"last_sync\":" << m_last_fetch_time.load()
        << ",\"last_error\":" << m_last_error.load()
        << ",\"local_items\":[";
@@ -498,6 +672,8 @@ std::string NewsTicker::get_status_json() const {
 
 void NewsTicker::render(SDL_Renderer* renderer, FontRenderer* font_renderer, const std::string& font_path, const SDL_Rect& bounds, int screen_w) {
     if (!renderer || !font_renderer || bounds.h <= 0 || bounds.w <= 0) return;
+    const InfopanelClip panel_clip(renderer, bounds);
+    if (!panel_clip) return;
     if (m_reset_scroll.exchange(false)) {
         m_local_scroll_offset = 0.0f;
         m_global_scroll_offset = 0.0f;
@@ -506,14 +682,14 @@ void NewsTicker::render(SDL_Renderer* renderer, FontRenderer* font_renderer, con
 
     int font_size = 11;
     int scroll_speed = 32;
-    std::string local_badge_name = "LOCAL";
+    std::string cfg_local_q;
+    bool has_matting = false;
     {
         std::shared_lock lk_cfg(g_config_mtx);
         font_size = std::clamp((int)round((double)g_cfg.news_font_size * screen_w / 1920.0), 9, 16);
         scroll_speed = std::clamp(g_cfg.news_scroll_speed, 10, 150);
-        if (!g_cfg.news_local_query.empty()) {
-            local_badge_name = "LOCAL " + g_cfg.news_local_query;
-        }
+        cfg_local_q = trim(g_cfg.news_local_query);
+        has_matting = g_cfg.matting;
     }
 
     const auto font_owner = font_renderer->load_font(font_path, font_size);
@@ -525,14 +701,17 @@ void NewsTicker::render(SDL_Renderer* renderer, FontRenderer* font_renderer, con
     SDL_FRect bg_rect = { (float)bounds.x, (float)bounds.y, (float)bounds.w, (float)bounds.h };
     SDL_RenderFillRect(renderer, &bg_rect);
 
-    // Skinny 2-line layout
-    int row_h = bounds.h / 2;
+    // Skinny 2-line layout (row 2 absorbs any odd-pixel remainder)
+    const int row1_h = bounds.h / 2;
+    const int row2_h = bounds.h - row1_h;
 
     // 2. Prepare tokens and measure total width for both rows
     std::vector<NewsItem> local_items, global_items;
+    std::string resolved_loc;
     bool rebuild = false;
     {
         std::shared_lock lk(m_items_mtx);
+        resolved_loc = m_local_location;
         rebuild = m_cached_items_generation != m_items_generation ||
                   m_cached_font_size != font_size || m_cached_font_path != font_path;
         if (rebuild) {
@@ -541,7 +720,17 @@ void NewsTicker::render(SDL_Renderer* renderer, FontRenderer* font_renderer, con
             m_cached_items_generation = m_items_generation;
         }
     }
+
+    // Build concise local badge text (prefers resolved city name over raw ZIP)
+    std::string badge_loc = !resolved_loc.empty() ? resolved_loc : cfg_local_q;
+    if (const auto comma = badge_loc.find(','); comma != std::string::npos) {
+        const std::string city = trim(badge_loc.substr(0, comma));
+        if (!city.empty()) badge_loc = city;
+    }
+    const std::string local_badge_name = badge_loc.empty() ? "LOCAL" : ("LOCAL " + badge_loc);
+
     if (rebuild) {
+        const bool fetched_once = m_last_fetch_time.load() > 0;
         const auto rebuild_row = [&](const std::vector<NewsItem>& items, bool local,
                                      std::vector<NewsHeadlineSpan>& spans, int& total_width) {
             spans.clear();
@@ -565,10 +754,19 @@ void NewsTicker::render(SDL_Renderer* renderer, FontRenderer* font_renderer, con
                 add(span, "   •   ", separator_color);
             }
             if (spans.empty()) {
-                add(spans.emplace_back(),
-                    local ? "   piTrove Local News  •  Updating latest headlines...   •   "
-                          : "   piTrove World News  •  Updating latest headlines...   •   ",
-                    {200, 215, 230, 255});
+                std::string placeholder;
+                if (!fetched_once) {
+                    placeholder = local
+                        ? "   piTrove Local News  •  Updating latest headlines...   •   "
+                        : "   piTrove World News  •  Updating latest headlines...   •   ";
+                } else if (local) {
+                    placeholder = badge_loc.empty()
+                        ? "   piTrove Local News  •  Set a ZIP code or city in settings   •   "
+                        : ("   piTrove Local News  •  No recent local headlines for " + badge_loc + "   •   ");
+                } else {
+                    placeholder = "   piTrove World News  •  Waiting for headlines...   •   ";
+                }
+                add(spans.emplace_back(), std::move(placeholder), {200, 215, 230, 255});
             }
             if (total_width <= 0) total_width = 100;
         };
@@ -595,31 +793,31 @@ void NewsTicker::render(SDL_Renderer* renderer, FontRenderer* font_renderer, con
         m_global_scroll_offset = std::fmod(m_global_scroll_offset, (float)m_cached_global_total_w);
     }
 
-    // Fixed left pinned badge (with padding inside visible matte margin)
-    int badge_w = (int)round(110.0 * screen_w / 1920.0);
-    bool has_matting = false;
-    int mat_size = 0;
-    {
-        std::shared_lock lk_cfg(g_config_mtx);
-        has_matting = g_cfg.matting;
-        mat_size = (int)round((double)g_cfg.matting_size * screen_w / 1920.0);
-    }
-    int badge_start_x = bounds.x + (has_matting ? (int)round(((double)mat_size * 0.5) + 10.0) : (int)round(16.0 * screen_w / 1920.0));
-    int visible_start_x = badge_start_x + badge_w + (int)round(6.0 * screen_w / 1920.0);
-    int visible_end_x = has_matting ? (screen_w - (int)round((double)mat_size * 0.8)) : (bounds.x + bounds.w);
+    // Fixed left pinned badge calibrated inside physical matte X in [60, 1860]
+    const auto px = [screen_w](int value) { return panel_px(value, screen_w); };
+    const int dot_r = px(3);
+    const int dot_pad = px(10) + dot_r * 2 + px(6);
+    int local_label_w = 0, label_h = 0;
+    font_renderer->measure(font, local_badge_name, local_label_w, label_h);
+    const int badge_w = std::clamp(dot_pad + local_label_w + px(10), px(110), px(210));
+    const int matte_x = has_matting ? px(60) : 0;
+    const int badge_start_x = bounds.x + (has_matting ? matte_x : px(16));
+    const int visible_start_x = badge_start_x + badge_w + px(6);
+    const int visible_end_x = bounds.x + bounds.w - matte_x;
+    const int font_h = font.font ? TTF_GetFontHeight(font.font) : font_size;
 
     // Helper lambda to render colorized scrolling news row
-    auto render_news_row = [&](int y_offset, float scroll_offset, const std::vector<NewsHeadlineSpan>& spans) {
+    auto render_news_row = [&](int y_offset, int rh, float scroll_offset, const std::vector<NewsHeadlineSpan>& spans) {
         const SDL_Rect clip_rect = {
             visible_start_x,
             bounds.y + y_offset,
             std::max(0, visible_end_x - visible_start_x),
-            row_h
+            rh
         };
         const InfopanelClip row_clip(renderer, clip_rect);
         if (!row_clip) return;
 
-        int text_y = bounds.y + y_offset + (row_h - font_size) / 2 - 1;
+        int text_y = bounds.y + y_offset + (rh - font_h) / 2;
         int cur_x = visible_start_x - (int)scroll_offset;
 
         size_t start_span_idx = 0;
@@ -644,43 +842,46 @@ void NewsTicker::render(SDL_Renderer* renderer, FontRenderer* font_renderer, con
             cur_x += span.total_w;
             span_idx++;
         }
-
     };
 
     // Render Row 1: Local News
-    render_news_row(0, m_local_scroll_offset, m_cached_local_spans);
+    render_news_row(0, row1_h, m_local_scroll_offset, m_cached_local_spans);
 
     // Render Row 2: Global News
-    render_news_row(row_h, m_global_scroll_offset, m_cached_global_spans);
+    render_news_row(row1_h, row2_h, m_global_scroll_offset, m_cached_global_spans);
 
-    // 4. Render pinned left badges
-    auto render_badge = [&](int y_offset, const std::string& label, uint8_t dot_r_c, uint8_t dot_g_c, uint8_t dot_b_c) {
-        SDL_FRect b_rect = { 0.0f, (float)(bounds.y + y_offset), (float)(badge_start_x + badge_w), (float)row_h };
+    // 4. Render pinned left badges (anchored to bounds.x and ellipsized to badge_w)
+    auto render_badge = [&](int y_offset, int rh, const std::string& label, uint8_t dot_r_c, uint8_t dot_g_c, uint8_t dot_b_c) {
+        const int badge_right = badge_start_x + badge_w;
+        SDL_FRect b_rect = { (float)bounds.x, (float)(bounds.y + y_offset), (float)std::max(0, badge_right - bounds.x), (float)rh };
         SDL_SetRenderDrawColor(renderer, 18, 24, 38, 250);
         SDL_RenderFillRect(renderer, &b_rect);
 
         SDL_SetRenderDrawColor(renderer, 0, 200, 255, 100);
-        SDL_FRect div = { (float)(badge_start_x + badge_w - 2), (float)(bounds.y + y_offset), 2.0f, (float)row_h };
+        SDL_FRect div = { (float)(badge_right - 2), (float)(bounds.y + y_offset), 2.0f, (float)rh };
         SDL_RenderFillRect(renderer, &div);
 
-        int dot_r = (int)round(3.0 * screen_w / 1920.0);
-        int dot_x = badge_start_x + (int)round(10.0 * screen_w / 1920.0);
-        int dot_y = bounds.y + y_offset + row_h / 2;
+        const int dot_x = badge_start_x + px(10);
+        const int dot_y = bounds.y + y_offset + rh / 2;
         SDL_FRect dot = { (float)(dot_x - dot_r), (float)(dot_y - dot_r), (float)(dot_r * 2), (float)(dot_r * 2) };
         SDL_SetRenderDrawColor(renderer, dot_r_c, dot_g_c, dot_b_c, 255);
         SDL_RenderFillRect(renderer, &dot);
 
-        int text_y = bounds.y + y_offset + (row_h - font_size) / 2 - 1;
-        font_renderer->draw_text(dot_x + dot_r + 6, text_y, font, label, 255, 255, 255, 255);
+        const int label_x = dot_x + dot_r + px(6);
+        const int label_max_w = std::max(0, badge_right - label_x - px(6));
+        const int text_y = bounds.y + y_offset + (rh - font_h) / 2;
+        font_renderer->draw_text(label_x, text_y, font,
+                                 font_renderer->ellipsize(font, label, label_max_w),
+                                 255, 255, 255, 255);
     };
 
-    // Badge 1: LOCAL (Slate Grey dot)
-    render_badge(0, local_badge_name, 140, 150, 165);
+    // Badge 1: LOCAL
+    render_badge(0, row1_h, local_badge_name, 140, 150, 165);
 
-    // Badge 2: WORLD (Slate Grey dot)
-    render_badge(row_h, "WORLD", 140, 150, 165);
+    // Badge 2: WORLD
+    render_badge(row1_h, row2_h, "WORLD", 140, 150, 165);
 
-    // Accent top border line (vibrant cyan / electric blue) - drawn last across entire screen
+    // Accent top border line (vibrant cyan / electric blue) - drawn last across entire bar
     SDL_SetRenderDrawColor(renderer, 0, 200, 255, 220);
     SDL_FRect top_line = { (float)bounds.x, (float)bounds.y, (float)bounds.w, 2.0f };
     SDL_RenderFillRect(renderer, &top_line);

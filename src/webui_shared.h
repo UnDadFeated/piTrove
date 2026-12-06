@@ -63,7 +63,8 @@ window.FrameUI=(()=>{
   });
   window.addEventListener('storage',e=>{
    if(e.key==='pitrove-appearance'){appearance=read('pitrove-appearance')||'system';select.value=appearance;applyTheme();}
-   if(e.key==='api_key')$('sign-out').hidden=!storedKey();
+   if(e.key==='api_key'){if(!e.newValue){sessionSet('api_key','');}else{locked=false;sessionSet('pitrove-key-rejected','');if($('unlock'))$('unlock').hidden=true;}$('sign-out').hidden=!storedKey();}
+   if(e.key==='pitrove-signed-out'&&e.newValue){sessionSet('api_key','');locked=true;sessionSet('pitrove-key-rejected','1');$('sign-out').hidden=!storedKey();access();}
   });
  }
  document.addEventListener('DOMContentLoaded',init);
@@ -85,7 +86,7 @@ inline std::string start(std::string_view title, std::string_view active) {
     for(const auto& n : {Nav{"remote","/#remote","home","Frame"},Nav{"chores","/chores","check","Chores"},Nav{"settings","/config","settings","Settings"},Nav{"logs","/#logs","activity","Activity"}}) {
         html+="<a class=\"nav-link\" data-page=\""+std::string(n.id)+"\" href=\""+n.href+"\""+(active==n.id?" aria-current=\"page\"":"")+"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-"+n.icon+"\"/></svg><span>"+n.text+"</span></a>";
     }
-    return html+R"SHELL(</nav><main id="main" tabindex="-1"><form id="unlock" class="card access-card" hidden><h2>Unlock your controller</h2><p>Enter the access key configured for your frame.</p><label for="api-key">Controller access key</label><div class="row"><input id="api-key" class="grow" type="password" autocomplete="current-password" required><button id="unlock-submit" class="primary">Unlock</button></div><label class="check-label"><input id="remember-key" type="checkbox">Remember on this device</label><p id="unlock-error" role="alert" class="danger" style="margin:10px 0 0"></p></form>)SHELL";
+    return html+R"SHELL(</nav><main id="main" tabindex="-1"><form id="unlock" class="card access-card" hidden><h2>Unlock your controller</h2><p>Enter the access key configured for your frame.</p><label for="api-key">Controller access key</label><div class="row"><input id="api-key" class="grow" type="password" autocomplete="current-password"><button id="unlock-submit" class="primary">Unlock</button></div><label class="check-label"><input id="remember-key" type="checkbox">Remember on this device</label><p id="unlock-error" role="alert" class="danger" style="margin:10px 0 0"></p></form>)SHELL";
 }
 inline std::string end(std::string_view version) {
     return "</main><footer class=\"site-footer\"><span>piTrove "+std::string(version)+"</span><span>Made for the moments at home.</span></footer></div><div id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\"></div></body></html>";

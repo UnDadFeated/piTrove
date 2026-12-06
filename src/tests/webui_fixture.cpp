@@ -9,13 +9,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <filesystem>
+#include <cstdlib>
 #include <iostream>
 int main(int argc,char** argv) {
     if(argc!=2)return 1;const std::string dir=argv[1];std::filesystem::create_directories(dir);
     if(!chores::g_store.open(dir+"/chores.db").ok())return 1;
     Config cfg;cfg.timezone="America/Los_Angeles";cfg.media_dir=dir;cfg.cache_dir=dir;cfg.log_dir=dir;cfg.http_api_key="chores-fixture-key";
     const std::string config_path=dir+"/config.toml";if(std::filesystem::exists(config_path))cfg.load(config_path);else if(!cfg.save(config_path))return 1;
-    int fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0),yes=1;setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_port=htons(19030);addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    int fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0),yes=1;setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));sockaddr_in addr{};addr.sin_family=AF_INET;int port=19030;if(const char* env=std::getenv("PITROVE_TEST_PORT")){int p=std::atoi(env);if(p>0&&p<=65535)port=p;}addr.sin_port=htons(static_cast<uint16_t>(port));addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
     if(bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0||listen(fd,16)!=0)return 2;
     bool paused=false,shuffle=true;int index=0;
     while(true){int client=accept(fd,nullptr,nullptr);if(client<0)break;std::string raw;http_protocol::Request req;int status=200;std::string body,mime="application/json";

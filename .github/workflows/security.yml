@@ -8,6 +8,8 @@ on:
   schedule:
     - cron: "0 6 * * 1"
 
+permissions: {}
+
 jobs:
   scan:
     permissions:
@@ -19,6 +21,7 @@ jobs:
           persist-credentials: false
 
       - name: Build ARM64 image
+        id: build
         run: docker build --tag pitrove:security-scan .
 
       - name: Verify the production controller
@@ -39,7 +42,7 @@ jobs:
           output: trivy-image.sarif
 
       - name: Scan runtime image (full report including unfixed)
-        if: always()
+        if: always() && steps.build.outcome == 'success'
         env:
           TRIVY_VEX: .github/libxml2-backports.openvex.json
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

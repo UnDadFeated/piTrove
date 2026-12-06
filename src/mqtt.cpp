@@ -31,6 +31,8 @@ std::mutex lifecycle_mutex;
 std::mutex publish_mutex;
 MqttSession* active_session = nullptr;
 
+void publish_ha_discovery_for(const std::string& raw_prefix, const std::string& sensor_topic);
+
 std::string json_quote_content(std::string_view input) {
     std::string result;
     for (unsigned char ch : input) {
@@ -84,7 +86,7 @@ void on_subscribe(mosquitto*, void* context, int mid, int qos_count, const int* 
         g_last_motion_time.store(static_cast<int64_t>(std::time(nullptr)));
         mqtt_publish(session.prefix + "/status", online, true);
         mqtt_publish(session.prefix + "/status/screen", g_screen_blanked.load() ? "OFF" : "ON", true);
-        publish_ha_discovery();
+        publish_ha_discovery_for(session.prefix, session.sensor);
     } catch (...) {
         session.connected.store(false);
     }
@@ -112,7 +114,10 @@ void on_message(mosquitto*, void* context, const mosquitto_message* message) noe
             }
         };
         const bool on = payload == "ON" || payload == "1" || payload == "true";
-        if (!session.sensor.empty() && topic == session.sensor) {
+        bool sensor_matched = false;
+        if (!session.sensor.empty() &&
+            mosquitto_topic_matches_sub(session.sensor.c_str(), message->topic, &sensor_matched) == MOSQ_ERR_SUCCESS &&
+            sensor_matched) {
             if (on || payload == "motion") wake(true);
             return;
         }
@@ -141,10 +146,18 @@ void mqtt_publish(const std::string& topic, const std::string& payload, bool ret
 }
 
 void publish_ha_discovery() {
-    std::string prefix;
-    { std::shared_lock<std::shared_mutex> lk(g_config_mtx); prefix = g_cfg.mqtt_topic_prefix; }
-    
-    prefix = json_quote_content(prefix);
+    std::string prefix, sensor_topic;
+    {
+        std::shared_lock<std::shared_mutex> lk(g_config_mtx);
+        prefix = g_cfg.mqtt_topic_prefix;
+        sensor_topic = g_cfg.mqtt_motionsensor_topic;
+    }
+    publish_ha_discovery_for(prefix, sensor_topic);
+}
+
+namespace {
+void publish_ha_discovery_for(const std::string& raw_prefix, const std::string& sensor_topic) {
+    const std::string prefix = json_quote_content(raw_prefix);
 
     // Device configuration block
     std::string device_json = "\"device\":{"
@@ -197,23 +210,20 @@ void publish_ha_discovery() {
     mqtt_publish("homeassistant/button/piTrove_pause/config", pause_button_json, true);
 
     // 5. Motion Binary Sensor (if configured)
-    {
-        std::string sensor_topic;
-        { std::shared_lock<std::shared_mutex> lk(g_config_mtx); sensor_topic = g_cfg.mqtt_motionsensor_topic; }
-        if (!sensor_topic.empty()) {
-            std::string motion_sensor_json = "{"
-                "\"name\":\"Motion Sensor\","
-                "\"unique_id\":\"piTrove_motion_sensor\","
-                "\"state_topic\":\"" + json_quote_content(sensor_topic) + "\","
-                "\"payload_on\":\"ON\","
-                "\"payload_off\":\"OFF\","
-                "\"device_class\":\"motion\","
-                + device_json +
-                "}";
-            mqtt_publish("homeassistant/binary_sensor/piTrove_motion/config", motion_sensor_json, true);
-        }
+    if (!sensor_topic.empty()) {
+        std::string motion_sensor_json = "{"
+            "\"name\":\"Motion Sensor\","
+            "\"unique_id\":\"piTrove_motion_sensor\","
+            "\"state_topic\":\"" + json_quote_content(sensor_topic) + "\","
+            "\"payload_on\":\"ON\","
+            "\"payload_off\":\"OFF\","
+            "\"device_class\":\"motion\","
+            + device_json +
+            "}";
+        mqtt_publish("homeassistant/binary_sensor/piTrove_motion/config", motion_sensor_json, true);
     }
 }
+} // namespace
 
 void start_mqtt_client() {
     std::lock_guard lifecycle(lifecycle_mutex);

@@ -41,6 +41,8 @@ extern std::mutex g_sdl_image_mutex;
 #include <cstring>
 #include <unordered_map>
 #include <cmath>
+#include <limits>
+#include <nlohmann/json.hpp>
 #include <strings.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -65,6 +67,7 @@ static std::string g_oauth_authority;
 static std::jthread g_server_thread;
 static std::atomic<bool> g_server_running{false};
 static std::atomic<int> g_listen_fd{-1};
+static std::mutex g_listen_fd_mtx;
 static std::mutex g_connections_mtx;
 static int g_active_connections = 0;
 static std::unordered_map<uint32_t, int> g_peer_connections;
@@ -114,9 +117,17 @@ static std::mutex g_active_fds_mtx;
 static std::mutex g_capture_request_mtx;
 static std::mutex g_infopanels_lifecycle_mtx;
 
-static std::atomic<int64_t> g_last_next_cmd{0};
-static std::atomic<int64_t> g_last_prev_cmd{0};
-static constexpr int64_t CMD_COOLDOWN_MS = 500;
+static bool try_acquire_cooldown(std::atomic<int64_t>& last_ms, int64_t cooldown_ms) {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t prev = last_ms.load(std::memory_order_relaxed);
+    while (true) {
+        if (now_ms - prev < cooldown_ms) return false;
+        if (last_ms.compare_exchange_weak(prev, now_ms, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
 
 void register_client_fd(int fd) {
     std::lock_guard<std::mutex> lk(g_active_fds_mtx);
@@ -157,28 +168,11 @@ static bool spawn_tracked_thread(std::function<void()> func) {
 }
 
 static std::string parse_json_value(const std::string& json, const std::string& key) {
-    if (auto key_pos = json.find("\"" + key + "\""); key_pos == std::string::npos) return "";
-    else if (auto colon_pos = json.find(":", key_pos); colon_pos == std::string::npos) return "";
-    else if (auto quote_start = json.find("\"", colon_pos); quote_start == std::string::npos) return "";
-    else {
-        size_t quote_end = std::string::npos;
-        for (size_t i = quote_start + 1; i < json.size(); ++i) {
-            if (json[i] == '"') {
-                size_t bs_count = 0;
-                size_t j = i;
-                while (j > quote_start + 1 && json[j - 1] == '\\') {
-                    bs_count++;
-                    j--;
-                }
-                if (bs_count % 2 == 0) {
-                    quote_end = i;
-                    break;
-                }
-            }
-        }
-        if (quote_end == std::string::npos) return "";
-        return json.substr(quote_start + 1, quote_end - quote_start - 1);
-    }
+    const auto parsed = nlohmann::json::parse(json, nullptr, false);
+    if (!parsed.is_object()) return "";
+    const auto it = parsed.find(key);
+    if (it == parsed.end() || !it->is_string()) return "";
+    return it->get<std::string>();
 }
 
 static bool has_query_param(const std::string& request, const std::string& key) {
@@ -234,11 +228,11 @@ document.addEventListener('DOMContentLoaded',()=>{
  let timer;
  const update=data=>{
    clearTimeout(timer);
-   const labels={ready:'Start an import after linking your Google account.',picking:'Open Google Photos, choose your media, and select Done.',importing:'Importing your selection…',complete:'Imported '+data.imported+' new items.',partial:'Imported '+data.imported+' new items. '+data.failed+' could not be saved.',expired:'Selection expired. Start a new import.',failed:'Import failed. Start a new import.',unlinked:'Link your Google Photos account first.',authorization_failed:'Google did not create a Picker session. Check the enabled API and relink your account.'};
+   const labels={ready:'Start an import after linking your Google account.',creating:'Starting a Google Photos selection…',picking:'Open Google Photos, choose your media, and select Done.',importing:'Importing your selection…',complete:'Imported '+data.imported+' new items.',partial:'Imported '+data.imported+' new items. '+data.failed+' could not be saved.',expired:'Selection expired. Start a new import.',failed:'Import failed. Start a new import.',unlinked:'Link your Google Photos account first.',authorization_failed:'Google did not create a Picker session. Check the enabled API and relink your account.'};
    $('picker-status').textContent=labels[data.state]||'';
    const validLink=data.state==='picking'&&data.picker_url?.startsWith('https://photos.google.com/');
    const open=$('picker');open.hidden=!validLink;if(validLink)open.href=data.picker_url;else open.removeAttribute('href');
-   $('pick').disabled=data.state==='picking'||data.state==='importing';
+   $('pick').disabled=data.state==='creating'||data.state==='picking'||data.state==='importing';
    if($('pick').disabled)timer=setTimeout(refresh,5000);
  };
  const refresh=async()=>{try{update(await request('/api/google_photos/picker'));}catch(e){$('picker-status').textContent=e.message;}};
@@ -587,7 +581,7 @@ static void send_response(int fd, const std::string& status_line, const std::str
         "Cache-Control: no-store, must-revalidate\r\n"
         "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
         "Referrer-Policy: no-referrer\r\n"
-        "Content-Security-Policy: frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\n"
+        "Content-Security-Policy: default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\n"
         "Connection: close\r\n\r\n",
         status_line, mime == "text/html" ? "text/html; charset=utf-8" : mime, body.size());
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(response_timeout_ms);
@@ -620,7 +614,10 @@ static bool stream_regular_file(int fd, const std::string& path, std::string_vie
     auto remaining = static_cast<uintmax_t>(st.st_size);
     const auto headers = std::format(
         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n"
-        "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+        "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
+        "Connection: close\r\n\r\n",
         mime, remaining);
     if (!http_protocol::send_until(fd, headers, deadline)) return false;
 
@@ -804,6 +801,7 @@ static void handle_preview(int fd) {
     if (ext == ".png") mime = "image/png";
     else if (ext == ".webp") mime = "image/webp";
     else if (ext == ".gif") mime = "image/gif";
+    else if (ext == ".bmp") mime = "image/bmp";
 
     // CIFS can block inside open/fstat/read even with O_NONBLOCK. Keep those
     // calls off joinable HTTP workers and let the active I/O retain its slot
@@ -875,6 +873,7 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
     http_protocol::Request parsed_request;
     auto received = http_protocol::receive(client_fd, request, parsed_request, response_timeout_ms);
     if (received != http_protocol::Result::complete) {
+        if (received == http_protocol::Result::closed) return;
         const char* status = received == http_protocol::Result::too_large ? "HTTP/1.1 413 Payload Too Large" :
                              received == http_protocol::Result::timeout ? "HTTP/1.1 408 Request Timeout" :
                              "HTTP/1.1 400 Bad Request";
@@ -937,6 +936,11 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
         };
 
         auto is_authorized = [&](bool* status_details = nullptr) {
+            if (!http_protocol::controller_origin_allowed(parsed_request)) {
+                send_response(client_fd, "HTTP/1.1 403 Forbidden", "text/plain",
+                              "Open this action from your piTrove controller");
+                return false;
+            }
             const auto api_key = configured_key();
             const bool has_credentials = parsed_request.headers.contains("authorization");
             if (status_details && !has_credentials) {
@@ -944,11 +948,6 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                 return true;
             }
             if (status_details) *status_details = true;
-            if (!http_protocol::controller_origin_allowed(parsed_request)) {
-                send_response(client_fd, "HTTP/1.1 403 Forbidden", "text/plain",
-                              "Open this action from your piTrove controller");
-                return false;
-            }
             // Opt-in: with no key configured the control API stays open. Reported at
             // startup rather than enforced, so an absent key is a deliberate choice.
             if (api_key.empty()) return true;
@@ -1010,15 +1009,24 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                     return std::any_of(result.changed.begin(), result.changed.end(),
                                        [&](const std::string& id) { return id.starts_with(prefix); });
                 };
-                const bool master_changed = std::find(result.changed.begin(), result.changed.end(),
-                                                       "infopanels.enabled") != result.changed.end();
-                const bool update_news = master_changed || touched("news.") || touched("mqtt.timezone");
-                const bool update_calendar = master_changed || touched("gcalendar.") || touched("mqtt.timezone");
-                const bool update_stocks = master_changed || touched("stockstreamer.");
+                const auto touched_exact = [&](std::string_view exact) {
+                    return std::find(result.changed.begin(), result.changed.end(), exact) != result.changed.end();
+                };
+                const bool master_changed = touched_exact("infopanels.enabled");
+                const bool news_lifecycle = master_changed || touched_exact("news.enabled");
+                const bool news_data = touched_exact("news.local_query") || touched_exact("news.blacklist") || touched_exact("mqtt.timezone");
+                const bool cal_lifecycle = master_changed || touched_exact("gcalendar.enabled");
+                const bool cal_data = touched_exact("gcalendar.ical_url") || touched_exact("gcalendar.calendar_name") ||
+                                      touched_exact("gcalendar.max_events") || touched_exact("mqtt.timezone");
+                const bool stocks_lifecycle = master_changed || touched_exact("stockstreamer.enabled");
+                const bool stocks_data = touched_exact("stockstreamer.preset") || touched_exact("stockstreamer.symbols") ||
+                                         touched_exact("stockstreamer.crypto");
                 const bool update_photos = touched("google_photos.");
-                if (update_news || update_calendar || update_stocks || update_photos || touched("log.level")) {
-                    // Update against the latest saved config after entering the lifecycle lock.
-                    // A concurrent save can finish while the previous request joins a worker.
+                bool sync_news = false, sync_calendar = false, sync_stocks = false;
+                if (news_lifecycle || news_data || cal_lifecycle || cal_data ||
+                    stocks_lifecycle || stocks_data || update_photos || touched_exact("log.level")) {
+                    // Update lifecycle against the latest saved config under the lifecycle lock,
+                    // then run network refreshes asynchronously so POST /api/config stays responsive.
                     std::lock_guard lifecycle(g_infopanels_lifecycle_mtx);
                     bool news, calendar, stocks, photos;
                     std::string level;
@@ -1030,24 +1038,27 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                         photos = g_cfg.google_photos_enabled;
                         level = g_cfg.log_level;
                     }
-                    const auto reconcile = [](auto& integration, bool enabled) {
+                    const auto reconcile = [](auto& integration, bool enabled, bool data_changed, bool& need_sync) {
                         if (!enabled) integration.stop();
-                        else if (integration.is_running()) integration.sync();
-                        else integration.start();
+                        else if (!integration.is_running()) integration.start();
+                        else if (data_changed) need_sync = true;
                     };
-                    if (update_news) reconcile(g_news_ticker, news);
-                    if (update_calendar) reconcile(g_calendar, calendar);
-                    if (update_stocks) reconcile(g_stock_streamer, stocks);
+                    if (news_lifecycle || news_data) reconcile(g_news_ticker, news, news_data, sync_news);
+                    if (cal_lifecycle || cal_data) reconcile(g_calendar, calendar, cal_data, sync_calendar);
+                    if (stocks_lifecycle || stocks_data) reconcile(g_stock_streamer, stocks, stocks_data, sync_stocks);
                     if (update_photos) {
                         g_google_photos.stop();
                         if (photos) g_google_photos.start();
                     }
-                    if (touched("log.level")) {
+                    if (touched_exact("log.level")) {
                         g_logger.level.store(level == "debug" || level == "trace" ? LogLevel::DEBUG :
                             level == "warn" || level == "warning" ? LogLevel::WARN :
                             level == "error" ? LogLevel::ERROR : LogLevel::INFO);
                     }
                 }
+                if (sync_news) spawn_tracked_thread([]() { if (g_news_ticker.is_running()) g_news_ticker.sync(); });
+                if (sync_calendar) spawn_tracked_thread([]() { if (g_calendar.is_running()) g_calendar.sync(); });
+                if (sync_stocks) spawn_tracked_thread([]() { if (g_stock_streamer.is_running()) g_stock_streamer.sync(); });
             }
             send_response(client_fd, "HTTP/1.1 " + std::to_string(result.status) + (result.status==200?" OK":" Error"), "application/json; charset=utf-8", result.body);
         }
@@ -1064,11 +1075,6 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                           (response.status == 200 ? " OK" : " Error"), "application/json; charset=utf-8", response.body);
         }
         else if (matches_route("GET", "/google_photos_setup")) {
-            if (!oauth_loopback()) {
-                send_response(client_fd, "HTTP/1.1 400 Bad Request", "text/plain",
-                              "Open Google Photos through the localhost controller.");
-                return;
-            }
             send_response(client_fd, "HTTP/1.1 200 OK", "text/html; charset=utf-8", get_setup_html());
         }
         else if (matches_route("POST", "/google_photos_setup")) {
@@ -1088,7 +1094,8 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
             std::string state;
             {
                 std::lock_guard lock(g_oauth_flow_mtx);
-                state = g_oauth_state.begin(client_id, client_secret, redirect_uri);
+                state = g_oauth_state.begin(client_id, client_secret, redirect_uri,
+                                            OAuthState::Clock::now(), g_google_photos.generation());
                 if (!state.empty()) g_oauth_authority = host->second;
             }
             if (state.empty()) {
@@ -1107,7 +1114,6 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
         }
         else if (matches_route("GET", "/google_photos_callback") || matches_route("GET", "/oauth2callback")) {
             std::optional<OAuthState::Flow> flow;
-            const auto photos_generation = g_google_photos.generation();
             if (oauth_loopback()) {
                 std::lock_guard lock(g_oauth_flow_mtx);
                 if (strcasecmp(host->second.c_str(), g_oauth_authority.c_str()) == 0)
@@ -1133,7 +1139,7 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                     "&redirect_uri=" + http_protocol::url_encode(flow->redirect_uri) +
                     "&grant_type=authorization_code";
                 std::string json;
-                const bool exchanged = http_transfer::post_form("https://oauth2.googleapis.com/token", body, json);
+                const bool exchanged = http_transfer::post_form("https://oauth2.googleapis.com/token", body, json, &g_server_running);
                 std::string refresh_token = exchanged ? parse_json_value(json, "refresh_token") : "";
                 
                 if (refresh_token.empty()) {
@@ -1144,7 +1150,7 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                     
                     send_response(client_fd, "HTTP/1.1 200 OK", "text/html", get_error_html(err_desc));
                 } else {
-                    const auto result = g_google_photos.link_account(photos_generation, flow->client_id,
+                    const auto result = g_google_photos.link_account(flow->generation, flow->client_id,
                                                                     flow->client_secret, refresh_token);
                     if (result == GooglePhotosManager::LinkResult::stale) {
                         send_response(client_fd, "HTTP/1.1 409 Conflict", "text/html",
@@ -1161,7 +1167,7 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                 }
             }
         } 
-        else if (matches_route("GET", "/api/settings/update")) {
+        else if (matches_route("GET", "/api/settings/update") || matches_route("POST", "/api/settings/update")) {
             if (!is_authorized()) return;
             bool changed = false;
             bool validation_failed = false;
@@ -1258,13 +1264,66 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                 };
                 for (const auto* key : {"transition_effect", "news_source", "news_local_query",
                                         "gcalendar_name", "mqtt_broker", "mqtt_topic_prefix",
-                                        "google_photos_album_id"}) {
+                                        "google_photos_album_id", "timezone"}) {
                     if (!validation_failed && has_query_param(request, key)) {
                         if (!valid_text_param(get_query_param(request, key), 512)) {
                             validation_failed = true;
                             err_msg = std::string("Invalid characters or length for ") + key;
                         }
                     }
+                }
+                if (!validation_failed && has_query_param(request, "transition_effect")) {
+                    const std::string eff = get_query_param(request, "transition_effect");
+                    if (eff != "crossfade" && eff != "wipe" && eff != "pixelate" && eff != "dissolve" && eff != "ken_burns") {
+                        validation_failed = true;
+                        err_msg = "Invalid transition_effect";
+                    }
+                }
+                if (!validation_failed && has_query_param(request, "news_source")) {
+                    const std::string src = get_query_param(request, "news_source");
+                    if (src != "global" && src != "local") {
+                        validation_failed = true;
+                        err_msg = "Invalid news_source";
+                    }
+                }
+                if (!validation_failed && has_query_param(request, "mqtt_topic_prefix")) {
+                    const std::string pfx = get_query_param(request, "mqtt_topic_prefix");
+                    if (pfx.find_first_of("+#") != std::string::npos) {
+                        validation_failed = true;
+                        err_msg = "mqtt_topic_prefix must not contain '+' or '#'";
+                    }
+                }
+                if (!validation_failed && has_query_param(request, "news_refresh_minutes")) {
+                    int v = safe_stoi(get_query_param(request, "news_refresh_minutes"), -1);
+                    if (v < 5 || v > 120) { validation_failed = true; err_msg = "news_refresh_minutes must be between 5 and 120"; }
+                }
+                if (!validation_failed && has_query_param(request, "news_scroll_speed")) {
+                    int v = safe_stoi(get_query_param(request, "news_scroll_speed"), -1);
+                    if (v < 10 || v > 150) { validation_failed = true; err_msg = "news_scroll_speed must be between 10 and 150"; }
+                }
+                if (!validation_failed && has_query_param(request, "news_font_size")) {
+                    int v = safe_stoi(get_query_param(request, "news_font_size"), -1);
+                    if (v < 9 || v > 16) { validation_failed = true; err_msg = "news_font_size must be between 9 and 16"; }
+                }
+                if (!validation_failed && has_query_param(request, "gcalendar_refresh_minutes")) {
+                    int v = safe_stoi(get_query_param(request, "gcalendar_refresh_minutes"), -1);
+                    if (v < 5 || v > 120) { validation_failed = true; err_msg = "gcalendar_refresh_minutes must be between 5 and 120"; }
+                }
+                if (!validation_failed && has_query_param(request, "gcalendar_max_events")) {
+                    int v = safe_stoi(get_query_param(request, "gcalendar_max_events"), -1);
+                    if (v < 1 || v > 16) { validation_failed = true; err_msg = "gcalendar_max_events must be between 1 and 16"; }
+                }
+                if (!validation_failed && has_query_param(request, "matting_size")) {
+                    int v = safe_stoi(get_query_param(request, "matting_size"), -1);
+                    if (v < 0 || v > 500) { validation_failed = true; err_msg = "matting_size must be between 0 and 500"; }
+                }
+                if (!validation_failed && has_query_param(request, "geotag_offset_x")) {
+                    int v = safe_stoi(get_query_param(request, "geotag_offset_x"), 999999);
+                    if (v < -10000 || v > 10000) { validation_failed = true; err_msg = "geotag_offset_x must be between -10000 and 10000"; }
+                }
+                if (!validation_failed && has_query_param(request, "geotag_offset_y")) {
+                    int v = safe_stoi(get_query_param(request, "geotag_offset_y"), 999999);
+                    if (v < -10000 || v > 10000) { validation_failed = true; err_msg = "geotag_offset_y must be between -10000 and 10000"; }
                 }
                 if (!validation_failed && has_query_param(request, "news_blacklist")) {
                     if (!valid_text_param(get_query_param(request, "news_blacklist"), 4096)) {
@@ -1361,8 +1420,8 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                         if (g_cfg.matting != desired) { g_cfg.matting = desired; changed = true; }
                     }
                     if (has_query_param(request, "matting_size")) {
-                        std::string val = get_query_param(request, "matting_size");
-                        try { int v = std::clamp(std::stoi(val), 0, 500); if (g_cfg.matting_size != v) { g_cfg.matting_size = v; changed = true; } } catch(...) {}
+                        int v = std::clamp(safe_stoi(get_query_param(request, "matting_size"), g_cfg.matting_size), 0, 500);
+                        if (g_cfg.matting_size != v) { g_cfg.matting_size = v; changed = true; }
                     }
                     if (has_query_param(request, "geotag_enabled")) {
                         std::string val = get_query_param(request, "geotag_enabled");
@@ -1419,12 +1478,24 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                     }
                     if (has_query_param(request, "news_local_query")) {
                         std::string val = trim(get_query_param(request, "news_local_query"));
-                        if (!val.empty() && g_cfg.news_local_query != val) {
+                        if (g_cfg.news_local_query != val) {
                             g_cfg.news_local_query = val;
                             changed = true;
                             g_logger.info("HTTP: Updated news local query/zipcode to '{}'", val);
-                            refetch_news = true; // deferred: fetch_sync() re-locks g_config_mtx
+                            refetch_news = true; // deferred: sync() re-locks g_config_mtx
                         }
+                    }
+                    if (has_query_param(request, "news_refresh_minutes")) {
+                        int v = std::clamp(safe_stoi(get_query_param(request, "news_refresh_minutes"), g_cfg.news_refresh_minutes), 5, 120);
+                        if (g_cfg.news_refresh_minutes != v) { g_cfg.news_refresh_minutes = v; changed = true; }
+                    }
+                    if (has_query_param(request, "news_scroll_speed")) {
+                        int v = std::clamp(safe_stoi(get_query_param(request, "news_scroll_speed"), g_cfg.news_scroll_speed), 10, 150);
+                        if (g_cfg.news_scroll_speed != v) { g_cfg.news_scroll_speed = v; changed = true; }
+                    }
+                    if (has_query_param(request, "news_font_size")) {
+                        int v = std::clamp(safe_stoi(get_query_param(request, "news_font_size"), g_cfg.news_font_size), 9, 16);
+                        if (g_cfg.news_font_size != v) { g_cfg.news_font_size = v; changed = true; }
                     }
                     if (has_query_param(request, "news_blacklist")) {
                         std::string val = get_query_param(request, "news_blacklist");
@@ -1435,10 +1506,12 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                             dom = trim(dom);
                             if (!dom.empty()) bl.push_back(dom);
                         }
-                        g_cfg.news_blacklist = bl;
-                        changed = true;
-                        g_logger.info("HTTP: Updated news blacklist ({} entries)", bl.size());
-                        refetch_news = true; // deferred: fetch_sync() re-locks g_config_mtx
+                        if (g_cfg.news_blacklist != bl) {
+                            g_cfg.news_blacklist = std::move(bl);
+                            changed = true;
+                            g_logger.info("HTTP: Updated news blacklist ({} entries)", g_cfg.news_blacklist.size());
+                            refetch_news = true; // deferred: sync() re-locks g_config_mtx
+                        }
                     }
                     if (has_query_param(request, "gcalendar_enabled")) {
                         std::string val = get_query_param(request, "gcalendar_enabled");
@@ -1451,36 +1524,36 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                     }
 
                     if (has_query_param(request, "gcalendar_refresh_minutes")) {
-                        std::string val = get_query_param(request, "gcalendar_refresh_minutes");
-                        try {
-                            int v = std::clamp(std::stoi(val), 5, 120);
-                            if (g_cfg.gcalendar_refresh_minutes != v) {
-                                g_cfg.gcalendar_refresh_minutes = v;
-                                changed = true;
-                            }
-                        } catch(...) {}
+                        int v = std::clamp(safe_stoi(get_query_param(request, "gcalendar_refresh_minutes"), g_cfg.gcalendar_refresh_minutes), 5, 120);
+                        if (g_cfg.gcalendar_refresh_minutes != v) {
+                            g_cfg.gcalendar_refresh_minutes = v;
+                            changed = true;
+                        }
+                    }
+                    if (has_query_param(request, "gcalendar_max_events")) {
+                        int v = std::clamp(safe_stoi(get_query_param(request, "gcalendar_max_events"), g_cfg.gcalendar_max_events), 1, 16);
+                        if (g_cfg.gcalendar_max_events != v) {
+                            g_cfg.gcalendar_max_events = v;
+                            changed = refetch_calendar = true;
+                        }
                     }
                     if (has_query_param(request, "gcalendar_name")) {
                         std::string val = get_query_param(request, "gcalendar_name");
                         if (!val.empty() && g_cfg.gcalendar_name != val) { g_cfg.gcalendar_name = val; changed = refetch_calendar = true; }
                     }
                     if (has_query_param(request, "geotag_offset_x")) {
-                        std::string val = get_query_param(request, "geotag_offset_x");
-                        try { int v = std::stoi(val); if (g_cfg.geotag_offset_x != v) { g_cfg.geotag_offset_x = v; changed = true; } } catch(...) {}
+                        int v = std::clamp(safe_stoi(get_query_param(request, "geotag_offset_x"), g_cfg.geotag_offset_x), -10000, 10000);
+                        if (g_cfg.geotag_offset_x != v) { g_cfg.geotag_offset_x = v; changed = true; }
                     }
                     if (has_query_param(request, "geotag_offset_y")) {
-                        std::string val = get_query_param(request, "geotag_offset_y");
-                        try { int v = std::stoi(val); if (g_cfg.geotag_offset_y != v) { g_cfg.geotag_offset_y = v; changed = true; } } catch(...) {}
+                        int v = std::clamp(safe_stoi(get_query_param(request, "geotag_offset_y"), g_cfg.geotag_offset_y), -10000, 10000);
+                        if (g_cfg.geotag_offset_y != v) { g_cfg.geotag_offset_y = v; changed = true; }
                     }
                     if (has_query_param(request, "log_level")) {
                         std::string val = get_query_param(request, "log_level");
                         if (!val.empty() && g_cfg.log_level != val) {
                             g_cfg.log_level = val;
                             g_cfg.verbose = (val == "debug" || val == "trace");
-                            if (val == "debug" || val == "trace") g_logger.level = LogLevel::DEBUG;
-                            else if (val == "warn" || val == "warning") g_logger.level = LogLevel::WARN;
-                            else if (val == "error") g_logger.level = LogLevel::ERROR;
-                            else g_logger.level = LogLevel::INFO;
                             changed = true;
                         }
                     }
@@ -1532,10 +1605,17 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                         send_response(client_fd, "HTTP/1.1 500 Internal Server Error", "text/plain", "Failed to save configuration");
                         return;
                     }
+                    if (g_cfg.log_level != previous.log_level) {
+                        const auto& lvl = g_cfg.log_level;
+                        g_logger.level.store(lvl == "debug" || lvl == "trace" ? LogLevel::DEBUG :
+                            lvl == "warn" || lvl == "warning" ? LogLevel::WARN :
+                            lvl == "error" ? LogLevel::ERROR : LogLevel::INFO);
+                    }
                 }
             }
             // Lifecycle calls can join workers that read config. Serialize callers and
             // snapshot the latest desired state after releasing the config mutex.
+            bool started_news = false, started_calendar = false;
             if (!validation_failed && reconfigure_panels) {
                 std::lock_guard lifecycle(g_infopanels_lifecycle_mtx);
                 bool news, calendar, stocks, photos;
@@ -1546,17 +1626,17 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
                     stocks = g_cfg.infopanels_enabled && g_cfg.stockstreamer_enabled;
                     photos = g_cfg.google_photos_enabled;
                 }
-                if (news != g_news_ticker.is_running()) { if (news) g_news_ticker.start(); else g_news_ticker.stop(); }
-                if (calendar != g_calendar.is_running()) { if (calendar) g_calendar.start(); else g_calendar.stop(); }
+                if (news != g_news_ticker.is_running()) { if (news) { g_news_ticker.start(); started_news = true; } else g_news_ticker.stop(); }
+                if (calendar != g_calendar.is_running()) { if (calendar) { g_calendar.start(); started_calendar = true; } else g_calendar.stop(); }
                 if (stocks != g_stock_streamer.is_running()) { if (stocks) g_stock_streamer.start(); else g_stock_streamer.stop(); }
                 if (photos != g_google_photos.is_running()) { if (photos) g_google_photos.start(); else g_google_photos.stop(); }
             }
-            // g_config_mtx is released above; fetch_sync() may now take its shared_lock.
-            if (!validation_failed && refetch_news) {
-                g_news_ticker.fetch_sync();
+            // g_config_mtx is released above; dispatch refreshes asynchronously if active.
+            if (!validation_failed && refetch_news && !started_news && g_news_ticker.is_running()) {
+                spawn_tracked_thread([]() { if (g_news_ticker.is_running()) g_news_ticker.sync(); });
             }
-            if (!validation_failed && refetch_calendar && g_calendar.is_running()) {
-                g_calendar.sync();
+            if (!validation_failed && refetch_calendar && !started_calendar && g_calendar.is_running()) {
+                spawn_tracked_thread([]() { if (g_calendar.is_running()) g_calendar.sync(); });
             }
 
             if (validation_failed) {
@@ -1621,8 +1701,10 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
         }
         else if (matches_route("GET", "/api/calendar/sync") || matches_route("POST", "/api/calendar/sync")) {
             if (is_authorized()) {
-                if (spawn_tracked_thread([]() {
-                    g_calendar.sync();
+                if (!g_calendar.is_running()) {
+                    send_response(client_fd, "HTTP/1.1 200 OK", "application/json", "{\"status\":\"disabled\",\"message\":\"Calendar is disabled\"}");
+                } else if (spawn_tracked_thread([]() {
+                    if (g_calendar.is_running()) g_calendar.sync();
                 })) {
                     send_response(client_fd, "HTTP/1.1 200 OK", "application/json", "{\"status\":\"ok\",\"message\":\"Calendar sync triggered\"}");
                 } else {
@@ -1639,78 +1721,67 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
             if (!is_authorized(&include_private_details)) return;
             send_response(client_fd, "HTTP/1.1 200 OK", "application/json", get_api_status(include_private_details));
         } 
-        else if (matches_route("GET", "/api/next")) {
+        else if (matches_route("GET", "/api/next") || matches_route("POST", "/api/next")) {
             if (!is_authorized()) return;
-            static std::atomic<int64_t> last_next_ms{0};
-            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (now_ms - last_next_ms.load() < 500) {
+            static std::atomic<int64_t> last_next_ms{std::numeric_limits<int64_t>::min() / 2};
+            if (!try_acquire_cooldown(last_next_ms, 500)) {
                 send_response(client_fd, "HTTP/1.1 429 Too Many Requests", "text/plain", "Rate limited");
                 return;
             }
-            last_next_ms.store(now_ms);
             g_remote_command.store(1);
             send_response(client_fd, "HTTP/1.1 200 OK", "application/json", "{\"status\":\"ok\"}");
         } 
         else if (parsed_request.method == "GET" && parsed_request.path.starts_with("/api/screenshots/")) {
             if (!is_authorized()) return;
             std::string sub = parsed_request.path.substr(std::string_view("/api/screenshots/").size());
-            handle_screenshot_file(client_fd, http_protocol::decode_form(sub));
+            handle_screenshot_file(client_fd, http_protocol::decode_percent(sub));
         }
         else if (matches_route("GET", "/api/screenshots")) {
             if (!is_authorized()) return;
             handle_screenshots_list(client_fd);
         }
         else if (matches_route("GET", "/api/screenshot")) {
-            // Was the only state-changing route with neither is_authorized nor a cooldown:
-            // each call blocks its worker up to 5s and forces a full framebuffer readback
+            // Each call blocks its worker up to 5s and forces a full framebuffer readback
             // plus PNG encode on the render thread.
             if (!is_authorized()) return;
-            static std::atomic<int64_t> last_shot_ms{0};
-            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (now_ms - last_shot_ms.load() < 2000) {
+            static std::atomic<int64_t> last_shot_ms{std::numeric_limits<int64_t>::min() / 2};
+            if (!try_acquire_cooldown(last_shot_ms, 2000)) {
                 send_response(client_fd, "HTTP/1.1 429 Too Many Requests", "text/plain", "Rate limited");
                 return;
             }
-            last_shot_ms.store(now_ms);
             handle_screenshot(client_fd);
         }
         else if (matches_route("GET", "/api/preview")) {
             if (!is_authorized()) return;
             handle_preview(client_fd);
         } 
-        else if (matches_route("GET", "/api/prev")) {
+        else if (matches_route("GET", "/api/prev") || matches_route("POST", "/api/prev")) {
             if (!is_authorized()) return;
-            static std::atomic<int64_t> last_prev_ms{0};
-            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (now_ms - last_prev_ms.load() < 500) {
+            static std::atomic<int64_t> last_prev_ms{std::numeric_limits<int64_t>::min() / 2};
+            if (!try_acquire_cooldown(last_prev_ms, 500)) {
                 send_response(client_fd, "HTTP/1.1 429 Too Many Requests", "text/plain", "Rate limited");
                 return;
             }
-            last_prev_ms.store(now_ms);
             g_remote_command.store(2);
             send_response(client_fd, "HTTP/1.1 200 OK", "application/json", "{\"status\":\"ok\"}");
         } 
-        else if (matches_route("GET", "/api/pause")) {
+        else if (matches_route("GET", "/api/pause") || matches_route("POST", "/api/pause")) {
             if (!is_authorized()) return;
-            static std::atomic<int64_t> last_pause_ms{0};
-            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (now_ms - last_pause_ms.load() < 500) {
+            static std::atomic<int64_t> last_pause_ms{std::numeric_limits<int64_t>::min() / 2};
+            if (!try_acquire_cooldown(last_pause_ms, 500)) {
                 send_response(client_fd, "HTTP/1.1 429 Too Many Requests", "text/plain", "Rate limited");
                 return;
             }
-            last_pause_ms.store(now_ms);
             g_remote_command.store(3);
             send_response(client_fd, "HTTP/1.1 200 OK", "application/json", "{\"status\":\"ok\"}");
         } 
-        else if (matches_route("GET", "/api/toggle_shuffle")) {
+        else if (matches_route("GET", "/api/toggle_shuffle") || matches_route("POST", "/api/toggle_shuffle")) {
             if (!is_authorized()) return;
-            static std::atomic<int64_t> last_shuffle_ms{0};
-            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (now_ms - last_shuffle_ms.load() < 500) {
+            static std::atomic<int64_t> last_shuffle_ms{std::numeric_limits<int64_t>::min() / 2};
+            if (!try_acquire_cooldown(last_shuffle_ms, 500)) {
                 send_response(client_fd, "HTTP/1.1 429 Too Many Requests", "text/plain", "Rate limited");
                 return;
             }
-            last_shuffle_ms.store(now_ms);
             {
                 std::lock_guard lock(g_config_mtx);
                 const bool previous = g_cfg.shuffle;
@@ -1731,46 +1802,40 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
         }
         else if (matches_route("GET", "/api/news/refresh") || matches_route("POST", "/api/news/refresh")) {
             if (!is_authorized()) return;
-            g_news_ticker.sync();
+            if (g_news_ticker.is_running()) g_news_ticker.sync();
             send_response(client_fd, "HTTP/1.1 200 OK", "application/json", g_news_ticker.get_status_json());
         }
-        else if (matches_route("GET", "/api/restart")) {
+        else if (matches_route("GET", "/api/restart") || matches_route("POST", "/api/restart")) {
             if (!is_authorized()) return;
-            static std::atomic<int64_t> last_restart_ms{0};
-            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (now_ms - last_restart_ms.load() < 500) {
+            static std::atomic<int64_t> last_restart_ms{std::numeric_limits<int64_t>::min() / 2};
+            if (!try_acquire_cooldown(last_restart_ms, 500)) {
                 send_response(client_fd, "HTTP/1.1 429 Too Many Requests", "text/plain", "Rate limited");
                 return;
             }
-            last_restart_ms.store(now_ms);
             request_log.write();
             g_running.store(false);
             send_response(client_fd, "HTTP/1.1 200 OK", "application/json", "{\"status\":\"ok\"}");
         } 
-        else if (matches_route("GET", "/api/toggle_screen")) {
+        else if (matches_route("GET", "/api/toggle_screen") || matches_route("POST", "/api/toggle_screen")) {
             if (!is_authorized()) return;
-            static std::atomic<int64_t> last_toggle_screen_ms{0};
-            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (now_ms - last_toggle_screen_ms.load() < 500) {
+            static std::atomic<int64_t> last_toggle_screen_ms{std::numeric_limits<int64_t>::min() / 2};
+            if (!try_acquire_cooldown(last_toggle_screen_ms, 500)) {
                 send_response(client_fd, "HTTP/1.1 429 Too Many Requests", "text/plain", "Rate limited");
                 return;
             }
-            last_toggle_screen_ms.store(now_ms);
             toggle_display_power();
-            std::string prefix, topic;
-            { std::shared_lock lk(g_config_mtx); prefix = g_cfg.mqtt_topic_prefix; topic = g_cfg.mqtt_motionsensor_topic; }
+            std::string prefix;
+            { std::shared_lock lk(g_config_mtx); prefix = g_cfg.mqtt_topic_prefix; }
             mqtt_publish(prefix + "/status/screen", g_screen_blanked.load() ? "OFF" : "ON", true);
             send_response(client_fd, "HTTP/1.1 200 OK", "application/json", "{\"status\":\"ok\"}");
         }
-        else if (matches_route("GET", "/api/trigger_motion")) {
+        else if (matches_route("GET", "/api/trigger_motion") || matches_route("POST", "/api/trigger_motion")) {
             if (!is_authorized()) return;
-            static std::atomic<int64_t> last_motion_ms{0};
-            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (now_ms - last_motion_ms.load() < 500) {
+            static std::atomic<int64_t> last_motion_ms{std::numeric_limits<int64_t>::min() / 2};
+            if (!try_acquire_cooldown(last_motion_ms, 500)) {
                 send_response(client_fd, "HTTP/1.1 429 Too Many Requests", "text/plain", "Rate limited");
                 return;
             }
-            last_motion_ms.store(now_ms);
             g_last_motion_time.store(static_cast<int64_t>(std::time(nullptr)));
             std::string prefix, sensor_topic;
             { std::shared_lock lk(g_config_mtx); prefix = g_cfg.mqtt_topic_prefix; sensor_topic = g_cfg.mqtt_motionsensor_topic; }
@@ -1780,26 +1845,26 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
             if (!sensor_topic.empty()) {
                 mqtt_publish(sensor_topic, "ON", false);
                 std::string topic_copy = sensor_topic;
-                spawn_tracked_thread([topic_copy]() {
+                if (!spawn_tracked_thread([topic_copy]() {
                     for (int i = 0; i < 20 && g_server_running.load(); i++) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     }
                     if (g_server_running.load()) {
                         mqtt_publish(topic_copy, "OFF", false);
                     }
-                });
+                })) {
+                    g_logger.warn("HTTP: Could not schedule motion-reset OFF publish");
+                }
             }
             send_response(client_fd, "HTTP/1.1 200 OK", "application/json", "{\"status\":\"ok\"}");
         }
-        else if (matches_route("GET", "/api/play_video")) {
+        else if (matches_route("GET", "/api/play_video") || matches_route("POST", "/api/play_video")) {
             if (!is_authorized()) return;
-            static std::atomic<int64_t> last_video_ms{0};
-            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (now_ms - last_video_ms.load() < 500) {
+            static std::atomic<int64_t> last_video_ms{std::numeric_limits<int64_t>::min() / 2};
+            if (!try_acquire_cooldown(last_video_ms, 500)) {
                 send_response(client_fd, "HTTP/1.1 429 Too Many Requests", "text/plain", "Rate limited");
                 return;
             }
-            last_video_ms.store(now_ms);
             g_remote_command.store(5);
             send_response(client_fd, "HTTP/1.1 200 OK", "application/json", "{\"status\":\"forcing_next_video\"}");
         }
@@ -1833,7 +1898,10 @@ static void server_loop(int port) {
         server_addr.sin_port = htons(current_port);
 
         if (bind(socket_fd, (struct sockaddr*)&server_addr, sizeof(server_addr)) >= 0) {
-            g_listen_fd.store(socket_fd);
+            {
+                std::lock_guard lk(g_listen_fd_mtx);
+                g_listen_fd.store(socket_fd);
+            }
             bound = true;
             break;
         }
@@ -1849,17 +1917,13 @@ static void server_loop(int port) {
     }
 
     if (current_port != port) {
-        g_logger.warn("HTTP: Port {} was in use. Dynamic fallback bound to port {}", port, current_port);
-        {
-            std::lock_guard lock(g_config_mtx);
-            g_cfg.http_port = current_port;
-        }
-        g_config_changed.store(true);
+        g_logger.warn("HTTP: Port {} was in use. Dynamic fallback bound to port {} (configured http_port unchanged)", port, current_port);
     }
 
     int active_fd = g_listen_fd.load();
     if (active_fd < 0 || listen(active_fd, 64) < 0) {
         g_logger.error("HTTP: Listen failed on socket.");
+        std::lock_guard lk(g_listen_fd_mtx);
         int fd_to_close = g_listen_fd.exchange(-1);
         if (fd_to_close >= 0) {
             close(fd_to_close);
@@ -1949,9 +2013,12 @@ static void server_loop(int port) {
         }
     }
 
-    int fd_to_close = g_listen_fd.exchange(-1);
-    if (fd_to_close >= 0) {
-        close(fd_to_close);
+    {
+        std::lock_guard lk(g_listen_fd_mtx);
+        int fd_to_close = g_listen_fd.exchange(-1);
+        if (fd_to_close >= 0) {
+            close(fd_to_close);
+        }
     }
     g_logger.info("HTTP: Background remote controller server stopped.");
 }
@@ -1970,9 +2037,12 @@ void stop_http_server() {
     g_server_running.store(false);
     
     // shutdown socket to interrupt select/accept
-    int fd = g_listen_fd.load();
-    if (fd >= 0) {
-        shutdown(fd, SHUT_RDWR);
+    {
+        std::lock_guard lk(g_listen_fd_mtx);
+        int fd = g_listen_fd.load();
+        if (fd >= 0) {
+            shutdown(fd, SHUT_RDWR);
+        }
     }
 
     // shutdown all active client connections to unblock reads/writes

@@ -56,7 +56,7 @@ static bool video_within_budget(AVFormatContext* fmt, const VideoLimits& limits)
         }
     }
     if (fmt->duration > 0) {
-        int seconds = static_cast<int>(fmt->duration / AV_TIME_BASE);
+        const int64_t seconds = fmt->duration / AV_TIME_BASE;
         if (seconds > limits.max_duration_seconds) {
             return false;
         }
@@ -196,15 +196,15 @@ constexpr int audio_channels = 2;
 constexpr int max_audio_frames = audio_rate * 16;
 }
 
-void VideoDecoder::queue_audio_locked(std::span<const int16_t> samples, double pts, bool syncing) {
+bool VideoDecoder::queue_audio_locked(std::span<const int16_t> samples, double pts, bool syncing) {
     const int queued = SDL_GetAudioStreamQueued(m_audio_stream);
-    if (queued < 0) return;
+    if (queued < 0) return true;
     constexpr int frame_size = sizeof(int16_t) * audio_channels;
     int capacity = max_audio_frames - queued / frame_size;
-    if (capacity <= 0) return;
+    if (capacity <= 0) return false;
     if (syncing && std::isfinite(pts)) {
         const double relative = pts - m_anchor_pts.load(std::memory_order_relaxed);
-        if (std::abs(relative) > 7 * 86400) return;
+        if (std::abs(relative) > 7 * 86400) return true;
         const int64_t desired = std::llround(relative * audio_rate);
         if (queued == 0) {
             const auto elapsed_ms = std::max(0.0, m_paused_at.value_or(SDL_GetTicks()) - m_anchor_wall_ms.load());
@@ -213,25 +213,26 @@ void VideoDecoder::queue_audio_locked(std::span<const int16_t> samples, double p
         }
         const int64_t offset = desired - m_audio_frames_submitted;
         // Fill short audio gaps with silence; trim packets preceding the frame clock.
-        if (offset > capacity) return;
+        if (offset > capacity) return false;
         if (offset > 0) {
             static constexpr std::array<int16_t, 2048> silence{};
             for (int64_t left = offset; left > 0;) {
                 const int frames = static_cast<int>(std::min<int64_t>(left, silence.size() / audio_channels));
-                if (!SDL_PutAudioStreamData(m_audio_stream, silence.data(), frames * frame_size)) return;
+                if (!SDL_PutAudioStreamData(m_audio_stream, silence.data(), frames * frame_size)) return false;
                 left -= frames;
                 capacity -= frames;
                 m_audio_frames_submitted += frames;
             }
         } else if (offset < 0) {
             const size_t trim = static_cast<size_t>(-offset) * audio_channels;
-            if (trim >= samples.size()) return;
+            if (trim >= samples.size()) return true;
             samples = samples.subspan(trim);
         }
     }
     const int frames = static_cast<int>(std::min(samples.size() / audio_channels, static_cast<size_t>(capacity)));
     if (frames > 0 && SDL_PutAudioStreamData(m_audio_stream, samples.data(), frames * frame_size))
         m_audio_frames_submitted += frames;
+    return true;
 }
 
 void VideoDecoder::push_audio_samples(std::span<const int16_t> samples, double pts) {
@@ -264,7 +265,7 @@ void VideoDecoder::submit_ready_audio_locked(bool syncing) {
     while (!m_audio_prebuffer.empty()) {
         const auto& chunk = m_audio_prebuffer.front();
         if (syncing && std::isfinite(chunk.pts) && chunk.pts > m_audio_reference_pts + 0.5) break;
-        queue_audio_locked(chunk.samples, chunk.pts, syncing);
+        if (!queue_audio_locked(chunk.samples, chunk.pts, syncing)) break;
         m_audio_prebuffer_samples -= chunk.samples.size();
         m_audio_prebuffer.pop();
     }
@@ -287,7 +288,7 @@ void VideoDecoder::note_frame_anchor(double pts_s, bool has_pts, bool stream_eof
     if (!has_pts) {
         // Trailing flush frames after demux EOF carry no pts - expected, not a
         // stream problem. Only latch the fallback for genuine mid-stream pts loss.
-        if (!stream_eof && m_pts_valid.load(std::memory_order_relaxed)) {
+        if ((!stream_eof || !m_v0_set.load(std::memory_order_relaxed)) && m_pts_valid.load(std::memory_order_relaxed)) {
             m_pts_valid.store(false, std::memory_order_relaxed);
             g_logger.warn("AV_SYNC: frame without valid pts, falling back to counter pacing");
         }
@@ -321,7 +322,7 @@ void VideoDecoder::rebase_presentation(double pts_s) {
     m_audio_frames_submitted = 0;
     if (m_audio_stream) {
         SDL_ClearAudioStream(m_audio_stream);
-        submit_ready_audio_locked(true);
+        submit_ready_audio_locked(m_av_sync.load(std::memory_order_relaxed) && m_pts_valid.load());
     }
 }
 
@@ -345,7 +346,11 @@ void VideoDecoder::set_paused(bool paused) {
 
 bool VideoDecoder::has_queued_audio() {
     std::lock_guard lock(m_audio_mtx);
-    return m_audio_stream && SDL_GetAudioStreamQueued(m_audio_stream) > 0;
+    if (!m_audio_stream) return false;
+    if (!m_audio_prebuffer.empty() && m_anchor_set.load(std::memory_order_relaxed)) {
+        submit_ready_audio_locked(m_av_sync.load(std::memory_order_relaxed) && m_pts_valid.load());
+    }
+    return SDL_GetAudioStreamQueued(m_audio_stream) > 0 || !m_audio_prebuffer.empty();
 }
 
 std::string VideoDecoder::get_current_path() const {
@@ -748,10 +753,23 @@ void VideoDecoder::decode_loop() {
                 if (avcodec_parameters_to_context(vcc, vp) < 0) throw std::runtime_error("Invalid fallback codec parameters");
                 int threads = std::thread::hardware_concurrency();
                 // Software decoder uses max_cores - 1 to preserve 1 core for system watchdogs & render loop
+                vcc->err_recognition = AV_EF_IGNORE_ERR;
+                vcc->error_concealment = FF_EC_GUESS_MVS | FF_EC_DEBLOCK;
                 vcc->flags2 |= AV_CODEC_FLAG2_FAST;
                 vcc->thread_count = (threads > 1) ? std::max(1, threads - 1) : 1;
-                vcc->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+                if ((vc->capabilities & AV_CODEC_CAP_FRAME_THREADS) && (vc->capabilities & AV_CODEC_CAP_SLICE_THREADS)) {
+                    vcc->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+                } else if (vc->capabilities & AV_CODEC_CAP_FRAME_THREADS) {
+                    vcc->thread_type = FF_THREAD_FRAME;
+                } else if (vc->capabilities & AV_CODEC_CAP_SLICE_THREADS) {
+                    vcc->thread_type = FF_THREAD_SLICE;
+                }
                 fallback_opened = (avcodec_open2(vcc, vc, nullptr) >= 0);
+                if (fallback_opened) {
+                    is_hw = false;
+                    is_m2m = false;
+                    av_buffer_unref(&hw_dev);
+                }
             }
         }
         if (!fallback_opened) {
@@ -791,9 +809,9 @@ void VideoDecoder::decode_loop() {
         }
     }
 
-    const size_t audio_lookahead = acc
+    const size_t audio_lookahead = (acc && audio_sample_rate > 0)
         ? std::max(size_t{1}, static_cast<size_t>(12.0 / std::max(0.001, m_frame_duration.load()))) : SIZE_MAX;
-    if (acc) init_audio();
+    if (acc && audio_sample_rate > 0) init_audio();
     m_max_queued_frames.store(std::min(m_max_queued_frames.load(), audio_lookahead));
 
     // Swresample — FFmpeg 6 uses swr_alloc_set_opts2 with robust channel layout fallbacks
@@ -849,8 +867,10 @@ void VideoDecoder::decode_loop() {
         if (matrix == AVCOL_SPC_BT2020_NCL || matrix == AVCOL_SPC_BT2020_CL) {
             output.colorspace = static_cast<SDL_Colorspace>(SDL_DEFINE_COLORSPACE(SDL_COLOR_TYPE_YCBCR,
                 full ? SDL_COLOR_RANGE_FULL : SDL_COLOR_RANGE_LIMITED, SDL_COLOR_PRIMARIES_BT2020,
-                source->color_trc == AVCOL_TRC_SMPTE2084 || vcc->color_trc == AVCOL_TRC_SMPTE2084
-                    ? SDL_TRANSFER_CHARACTERISTICS_PQ : SDL_TRANSFER_CHARACTERISTICS_BT2020_10BIT,
+                (source->color_trc == AVCOL_TRC_SMPTE2084 || vcc->color_trc == AVCOL_TRC_SMPTE2084)
+                    ? SDL_TRANSFER_CHARACTERISTICS_PQ
+                    : ((source->color_trc == AVCOL_TRC_ARIB_STD_B67 || vcc->color_trc == AVCOL_TRC_ARIB_STD_B67)
+                        ? SDL_TRANSFER_CHARACTERISTICS_HLG : SDL_TRANSFER_CHARACTERISTICS_BT2020_10BIT),
                 matrix == AVCOL_SPC_BT2020_CL ? SDL_MATRIX_COEFFICIENTS_BT2020_CL : SDL_MATRIX_COEFFICIENTS_BT2020_NCL,
                 SDL_CHROMA_LOCATION_LEFT));
         } else if (matrix == AVCOL_SPC_BT470BG || matrix == AVCOL_SPC_SMPTE170M ||
@@ -981,19 +1001,33 @@ void VideoDecoder::decode_loop() {
                     while (ret >= 0) {
                         ret = avcodec_receive_frame(acc, aframe);
                         if (ret != 0) break;
-                        if (swr && aframe->nb_samples > 0 && aframe->extended_data) {
-                            int max_s = (int)av_rescale_rnd(aframe->nb_samples, 48000, audio_sample_rate, AV_ROUND_UP);
-                            if ((size_t)max_s * 2 > audio_resample_buf.size()) {
-                                audio_resample_buf.resize((size_t)max_s * 2 + 1024);
+                        if (swr && audio_sample_rate > 0 && aframe->nb_samples > 0 && aframe->extended_data) {
+                            const int64_t delay = std::max<int64_t>(0, swr_get_delay(swr, audio_sample_rate));
+                            const int64_t scaled = av_rescale_rnd(delay + aframe->nb_samples, 48000, audio_sample_rate, AV_ROUND_UP);
+                            const int max_s = static_cast<int>(std::clamp<int64_t>(scaled, 1, 48000LL * 10));
+                            if (static_cast<size_t>(max_s) * 2 > audio_resample_buf.size()) {
+                                audio_resample_buf.resize(static_cast<size_t>(max_s) * 2 + 1024);
                             }
-                            uint8_t* outbuf[1] = { (uint8_t*)audio_resample_buf.data() };
+                            uint8_t* outbuf[1] = { reinterpret_cast<uint8_t*>(audio_resample_buf.data()) };
                             int os = swr_convert(swr, outbuf, max_s,
-                                                 (const uint8_t**)aframe->extended_data, aframe->nb_samples);
+                                                 const_cast<const uint8_t**>(aframe->extended_data), aframe->nb_samples);
                             int64_t apts = (aframe->best_effort_timestamp != AV_NOPTS_VALUE) ? aframe->best_effort_timestamp : aframe->pts;
                             double pa_s = (apts != AV_NOPTS_VALUE) ? av_q2d(fmt_ctx->streams[audio_stream_idx]->time_base) * apts : std::numeric_limits<double>::quiet_NaN();
-                            if (os > 0) { push_audio_samples({audio_resample_buf.data(), (size_t)(os * 2)}, pa_s); af_count += os; }
-                            
+                            if (os > 0) { push_audio_samples({audio_resample_buf.data(), static_cast<size_t>(os) * 2}, pa_s); af_count += os; }
                         }
+                    }
+                }
+                // Drain any remaining resampler filter delay samples at EOF
+                if (swr && audio_sample_rate > 0) {
+                    const int64_t rem = av_rescale_rnd(std::max<int64_t>(0, swr_get_delay(swr, audio_sample_rate)), 48000, audio_sample_rate, AV_ROUND_UP);
+                    if (rem > 0) {
+                        const int max_s = static_cast<int>(std::clamp<int64_t>(rem, 1, 48000LL * 4));
+                        if (static_cast<size_t>(max_s) * 2 > audio_resample_buf.size()) {
+                            audio_resample_buf.resize(static_cast<size_t>(max_s) * 2 + 1024);
+                        }
+                        uint8_t* outbuf[1] = { reinterpret_cast<uint8_t*>(audio_resample_buf.data()) };
+                        int os = swr_convert(swr, outbuf, max_s, nullptr, 0);
+                        if (os > 0) { push_audio_samples({audio_resample_buf.data(), static_cast<size_t>(os) * 2}, std::numeric_limits<double>::quiet_NaN()); af_count += os; }
                     }
                 }
             }
@@ -1004,10 +1038,17 @@ void VideoDecoder::decode_loop() {
             if (vcc) {
                 int send_ret = avcodec_send_packet(vcc, nullptr);
                 g_logger.debug("VIDEO_DEC: flush send ret={}", send_ret);
-                if (send_ret == 0 || send_ret == AVERROR(EAGAIN)) {
+                bool flush_pending = (send_ret == AVERROR(EAGAIN));
+                if (send_ret == 0 || flush_pending) {
                     while (is_running()) {
                         int flush_ret = avcodec_receive_frame(vcc, frame);
                         g_logger.debug("VIDEO_DEC: flush receive ret={}", flush_ret);
+                        if (flush_ret == AVERROR(EAGAIN) && flush_pending) {
+                            send_ret = avcodec_send_packet(vcc, nullptr);
+                            flush_pending = (send_ret == AVERROR(EAGAIN));
+                            if (send_ret == 0 || flush_pending) continue;
+                            break;
+                        }
                         if (flush_ret == AVERROR(EAGAIN) || flush_ret == AVERROR_EOF) break;
                         if (flush_ret < 0) {
                             g_logger.warn("VIDEO_DEC: Bad frame during flush ret={}, skipping", flush_ret);
@@ -1094,8 +1135,11 @@ void VideoDecoder::decode_loop() {
                 }
             }
             // Periodically refresh available RAM budget as played frames are freed from memory
-            if (vf_count % 60 == 0) {
-                size_t cap = calculate_max_queued_frames(m_target_width, m_target_height);
+            static thread_local int last_ram_refresh_vf = -1;
+            if (vf_count > 0 && (last_ram_refresh_vf < 0 || vf_count - last_ram_refresh_vf >= 60)) {
+                last_ram_refresh_vf = vf_count;
+                size_t cap = calculate_max_queued_frames(dst_w > 0 ? dst_w : m_target_width,
+                                                         dst_h > 0 ? dst_h : m_target_height);
                 if (m_decode_fast.load(std::memory_order_relaxed)) {
                     const size_t time_cap = m_frame_duration > 0 ? static_cast<size_t>(12.0 / m_frame_duration) : 360;
                     cap = std::min(std::max(time_cap, size_t{1}), cap);
@@ -1113,6 +1157,10 @@ void VideoDecoder::decode_loop() {
                     int r_drain = avcodec_receive_frame(vcc, frame);
                     if (r_drain == AVERROR(EAGAIN) || r_drain == AVERROR_EOF) break;
                     if (r_drain < 0) { av_frame_unref(frame); break; }
+                    if (frame->decode_error_flags != 0 || (frame->flags & AV_FRAME_FLAG_CORRUPT)) {
+                        av_frame_unref(frame);
+                        continue;
+                    }
                     
                     vf_count++;
                     m_decoded_frames.fetch_add(1, std::memory_order_relaxed);
@@ -1145,7 +1193,10 @@ void VideoDecoder::decode_loop() {
                     }
                     if (tmp_sw) av_frame_free(&tmp_sw);
                     int64_t pts_raw2 = pts_raw_pre;
-                    if (pts_raw2 != AV_NOPTS_VALUE) vf.pts = video_time_base * pts_raw2;
+                    if (pts_raw2 != AV_NOPTS_VALUE) {
+                        vf.pts = video_time_base * pts_raw2;
+                        m_last_frame_pts.store(vf.pts, std::memory_order_relaxed);
+                    }
                     note_frame_anchor(vf.pts, pts_raw2 != AV_NOPTS_VALUE, eof);
                     {
                         const long long wait_t0 = av_gettime_relative();
@@ -1160,13 +1211,14 @@ void VideoDecoder::decode_loop() {
                     last_frame_ms = av_gettime_relative();
                 }
                 // Retry sending the packet after GPU buffer space freed up
+                if (!is_running()) { av_packet_unref(pkt); break; }
                 ret = avcodec_send_packet(vcc, pkt);
             }
             av_packet_unref(pkt);
-            if (ret < 0) continue;
+            if (ret < 0 || !is_running()) continue;
 
             // Drain remaining frames from decoder
-            while (true) {
+            while (is_running()) {
             ret = avcodec_receive_frame(vcc, frame);
             // hot-path debug log omitted
             if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) break;
@@ -1261,18 +1313,19 @@ void VideoDecoder::decode_loop() {
             while (ret >= 0) {
                 ret = avcodec_receive_frame(acc, aframe);
                 if (ret != 0) break;
-                if (swr && aframe->nb_samples > 0 && aframe->extended_data) {
-                    int max_s = (int)av_rescale_rnd(aframe->nb_samples, 48000, audio_sample_rate, AV_ROUND_UP);
-                    if ((size_t)max_s * 2 > audio_resample_buf.size()) {
-                        audio_resample_buf.resize((size_t)max_s * 2 + 1024);
+                if (swr && audio_sample_rate > 0 && aframe->nb_samples > 0 && aframe->extended_data) {
+                    const int64_t delay = std::max<int64_t>(0, swr_get_delay(swr, audio_sample_rate));
+                    const int64_t scaled = av_rescale_rnd(delay + aframe->nb_samples, 48000, audio_sample_rate, AV_ROUND_UP);
+                    const int max_s = static_cast<int>(std::clamp<int64_t>(scaled, 1, 48000LL * 10));
+                    if (static_cast<size_t>(max_s) * 2 > audio_resample_buf.size()) {
+                        audio_resample_buf.resize(static_cast<size_t>(max_s) * 2 + 1024);
                     }
-                    uint8_t* outbuf[1] = { (uint8_t*)audio_resample_buf.data() };
+                    uint8_t* outbuf[1] = { reinterpret_cast<uint8_t*>(audio_resample_buf.data()) };
                     int os = swr_convert(swr, outbuf, max_s,
-                                         (const uint8_t**)aframe->extended_data, aframe->nb_samples);
+                                         const_cast<const uint8_t**>(aframe->extended_data), aframe->nb_samples);
                     int64_t apts = (aframe->best_effort_timestamp != AV_NOPTS_VALUE) ? aframe->best_effort_timestamp : aframe->pts;
                     double pa_s = (apts != AV_NOPTS_VALUE) ? av_q2d(fmt_ctx->streams[audio_stream_idx]->time_base) * apts : std::numeric_limits<double>::quiet_NaN();
-                    if (os > 0) { push_audio_samples({audio_resample_buf.data(), (size_t)(os * 2)}, pa_s); af_count += os; }
-                    
+                    if (os > 0) { push_audio_samples({audio_resample_buf.data(), static_cast<size_t>(os) * 2}, pa_s); af_count += os; }
                 }
             }
         } else {

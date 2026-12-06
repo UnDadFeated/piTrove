@@ -82,7 +82,12 @@ bool time_valid(const std::string& s) {
 }
 }
 bool is_valid_timezone(const std::string& tz) {
-    if (tz.empty() || tz.find("..") != std::string::npos || tz.front() == '/' || tz.size() > 128) return false;
+    if (tz.empty() || tz.size() > 128 || tz.front() == '/' || tz.back() == '/' ||
+        tz.find("..") != std::string::npos || tz.find("//") != std::string::npos) return false;
+    for (unsigned char c : tz) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '_' || c == '+' || c == '-' || c == '/')) return false;
+    }
     std::ifstream zone("/usr/share/zoneinfo/" + tz, std::ios::binary);
     char header[4]{};
     zone.read(header, 4);
@@ -149,6 +154,8 @@ Result apply(Config& config,const std::map<std::string,std::string>& values,cons
     if(candidate.timezone.empty())return error(400,"Display timezone cannot be empty.");
     if(!is_valid_timezone(candidate.timezone))return error(400,"Choose an installed display timezone, such as America/Los_Angeles.");
     if(!candidate.keepalive_gateway.empty()&&!is_valid_host_or_ip(candidate.keepalive_gateway))return error(400,"Keepalive gateway must be a valid IP address or hostname.");
+    if(candidate.mqtt_topic_prefix.find_first_of("+#")!=std::string::npos||(candidate.mqtt_enabled&&candidate.mqtt_topic_prefix.empty()))return error(400,"MQTT topic prefix cannot be empty when MQTT is enabled and must not contain '+' or '#'.");
+    if(candidate.stockstreamer_symbols.size()>24)return error(400,"Choose at most 24 stock symbols.");
     const auto has=[&](const std::string& id){
       if(values.contains("clear."+id))return true;
       const auto value=values.find(id);if(value==values.end())return false;
@@ -180,7 +187,9 @@ Result handle(Config& config,const std::string& method,const std::string& raw,co
     http_protocol::Request request;size_t required;
     if(http_protocol::parse(raw,request,required)!=http_protocol::Result::complete)return error(400,"Incomplete configuration request.");
     const auto type=request.headers.find("content-type");
-    if(type==request.headers.end()||type->second.substr(0,type->second.find(';'))!="application/x-www-form-urlencoded")return error(415,"Send form-encoded configuration changes.");
+    std::string media_type = type == request.headers.end() ? std::string{} : trim(std::string_view(type->second).substr(0, type->second.find(';')));
+    std::transform(media_type.begin(), media_type.end(), media_type.begin(), [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+    if(media_type!="application/x-www-form-urlencoded")return error(415,"Send form-encoded configuration changes.");
     if (!http_protocol::controller_origin_allowed(request))
         return error(403, "Open the configuration from your piTrove controller to save changes.");
     std::string_view body(raw.data()+raw.find("\r\n\r\n")+4,request.content_length);std::map<std::string,std::string> fields;

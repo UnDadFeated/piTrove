@@ -36,9 +36,12 @@ std::string GoogleCalendar::execute_http_get(const std::string& url) {
 
     // Cache-busting headers so Google FrontEnd (GFE) and intermediate proxies never serve stale feeds
     struct curl_slist* headers = nullptr;
-    headers = curl_slist_append(headers, "Cache-Control: no-cache, no-store, must-revalidate");
-    headers = curl_slist_append(headers, "Pragma: no-cache");
-    headers = curl_slist_append(headers, "Expires: 0");
+    auto add_hdr = [&](const char* h) {
+        if (struct curl_slist* next = curl_slist_append(headers, h)) headers = next;
+    };
+    add_hdr("Cache-Control: no-cache, no-store, must-revalidate");
+    add_hdr("Pragma: no-cache");
+    add_hdr("Expires: 0");
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 
     // Append dynamic epoch timestamp parameter to URL to bust edge CDN caching
@@ -191,6 +194,7 @@ bool seek_counted_rule(icalrecurrencetype& rule, icaltimetype& start, time_t cut
         }
         if (per_week == 0) return false;
         skipped = (slot / 7) * per_week + remainder;
+        if (!occurs_at(0)) ++skipped;
         while (!occurs_at(slot)) ++slot;
     }
     if (skipped >= rule.count) return false;
@@ -389,7 +393,9 @@ void GoogleCalendar::fetch_once(uint64_t generation) {
         e1.location = "Home";
         e1.start_time = now + 3600 * 2;
         e1.end_time = now + 3600 * 4;
+        e1.cutoff_time = e1.end_time;
         e1.all_day = false;
+        e1.formatted_date = format_epoch_tz(e1.start_time, tz, "%Y-%m-%d");
         e1.relative_day = "TODAY";
         e1.formatted_time = format_epoch_tz(e1.start_time, tz, "%I:%M %p") + " - " + format_epoch_tz(e1.end_time, tz, "%I:%M %p");
         sample_events.push_back(e1);
@@ -399,7 +405,9 @@ void GoogleCalendar::fetch_once(uint64_t generation) {
         e2.location = "Community Park";
         e2.start_time = now + 86400 + 3600 * 3;
         e2.end_time = now + 86400 + 3600 * 5;
+        e2.cutoff_time = e2.end_time;
         e2.all_day = false;
+        e2.formatted_date = format_epoch_tz(e2.start_time, tz, "%Y-%m-%d");
         e2.relative_day = "TOMORROW";
         e2.formatted_time = format_epoch_tz(e2.start_time, tz, "%I:%M %p") + " - " + format_epoch_tz(e2.end_time, tz, "%I:%M %p");
         sample_events.push_back(e2);
@@ -409,7 +417,9 @@ void GoogleCalendar::fetch_once(uint64_t generation) {
         e3.location = "Main Auditorium";
         e3.start_time = now + 86400 * 2;
         e3.end_time = now + 86400 * 2;
+        e3.cutoff_time = e3.end_time + 86400;
         e3.all_day = true;
+        e3.formatted_date = format_epoch_tz(e3.start_time, tz, "%Y-%m-%d");
         e3.relative_day = format_epoch_tz(e3.start_time, tz, "%a, %b %d");
         e3.formatted_time = "ALL DAY";
         sample_events.push_back(e3);
@@ -502,6 +512,14 @@ std::vector<CalendarEvent> GoogleCalendar::get_events() const {
 }
 
 std::string GoogleCalendar::get_status_json() const {
+    std::string tz = "UTC";
+    {
+        std::shared_lock cfg_lk(g_config_mtx);
+        tz = g_cfg.timezone;
+    }
+    const time_t now = time(nullptr);
+    const std::string today = format_epoch_tz(now, tz, "%Y-%m-%d");
+    const std::string tomorrow = format_tomorrow_tz(now, tz);
     std::shared_lock lk(m_events_mtx);
     std::ostringstream ss;
     ss << "{\"count\":" << m_events.size()
@@ -510,10 +528,15 @@ std::string GoogleCalendar::get_status_json() const {
        << ",\"events\":[";
     for (size_t i = 0; i < m_events.size(); ++i) {
         if (i > 0) ss << ",";
+        const std::string ev_date = m_events[i].start_time > 0
+            ? format_epoch_tz(m_events[i].start_time, tz, "%Y-%m-%d") : "";
+        const std::string rel = ev_date.empty() ? m_events[i].relative_day
+            : (ev_date == today ? "TODAY" : (ev_date == tomorrow ? "TOMORROW"
+               : format_epoch_tz(m_events[i].start_time, tz, "%a, %b %d")));
         ss << "{\"summary\":\"" << config_text::escape(m_events[i].summary) << "\""
            << ",\"location\":\"" << config_text::escape(m_events[i].location) << "\""
-           << ",\"relative_day\":\"" << m_events[i].relative_day << "\""
-           << ",\"time\":\"" << m_events[i].formatted_time << "\""
+           << ",\"relative_day\":\"" << config_text::escape(rel) << "\""
+           << ",\"time\":\"" << config_text::escape(m_events[i].formatted_time) << "\""
            << ",\"all_day\":" << (m_events[i].all_day ? "true" : "false") << "}";
     }
     ss << "]}";
@@ -545,7 +568,7 @@ static std::vector<std::string> wrap_text_to_width(FontRenderer* font_renderer, 
     return lines;
 }
 
-void GoogleCalendar::render(SDL_Renderer* renderer, FontRenderer* font_renderer, const std::string& font_path, const SDL_Rect& bounds, int screen_w) {
+void GoogleCalendar::render(SDL_Renderer* renderer, FontRenderer* font_renderer, const std::string& font_path, const SDL_Rect& bounds, int screen_w, int content_top) {
     if (!renderer || !font_renderer || bounds.h <= 0 || bounds.w <= 0) return;
 
     const InfopanelClip clip(renderer, bounds);
@@ -566,13 +589,11 @@ void GoogleCalendar::render(SDL_Renderer* renderer, FontRenderer* font_renderer,
     std::string tz = "UTC";
     std::string cal_name = "Family";
     bool has_matting = false;
-    int mat_size = 0;
     {
         std::shared_lock lk(g_config_mtx);
         tz = g_cfg.timezone;
         cal_name = g_cfg.gcalendar_name;
         has_matting = g_cfg.matting;
-        mat_size = (int)round((double)g_cfg.matting_size * screen_w / 1920.0);
     }
 
     time_t now = time(nullptr);
@@ -594,7 +615,9 @@ void GoogleCalendar::render(SDL_Renderer* renderer, FontRenderer* font_renderer,
     const int inner_width = bounds.w - 2 * px(18);
     if (inner_width <= 0) return;
     const int pad_x = bounds.x + px(18);
-    int cur_y = bounds.y + (has_matting ? (int)round(((double)mat_size * 0.5) + 10.0) : (int)round(20.0 * screen_w / 1920.0));
+    const int effective_top = content_top > 0 ? std::max(bounds.y, content_top)
+        : (bounds.y + (has_matting ? px(37) : 0));
+    int cur_y = effective_top + px(18);
 
     // Header title
     font_renderer->draw_text(pad_x, cur_y, title_font, font_renderer->ellipsize(title_font, day_str, inner_width), 255, 255, 255, 255);

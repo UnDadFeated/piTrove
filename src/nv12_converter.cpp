@@ -1,4 +1,6 @@
 #include "nv12_converter.h"
+#include <algorithm>
+#include <climits>
 #include <cstring>
 #include <cstdlib>
 extern "C" {
@@ -12,8 +14,8 @@ bool NV12Converter::convert(const AVFrame* source, VideoFrame& output, int targe
     if (!source || av_image_check_size(source->width, source->height, 0, nullptr) < 0) return false;
     bool downscale = target_w > 0 && target_h > 0 &&
                      (source->width > target_w || source->height > target_h);
-    const int width = downscale ? target_w : source->width;
-    const int height = downscale ? target_h : source->height;
+    const int width = downscale ? std::min(source->width, target_w) : source->width;
+    const int height = downscale ? std::min(source->height, target_h) : source->height;
     if (av_image_check_size(width, height, 0, nullptr) < 0) return false;
     int strides[4] = {};
     if (av_image_fill_linesizes(strides, AV_PIX_FMT_NV12, width) < 0) return false;
@@ -23,7 +25,7 @@ bool NV12Converter::convert(const AVFrame* source, VideoFrame& output, int targe
     VideoFrame frame;
     frame.width = width;
     frame.height = height;
-    frame.format = source->format;
+    frame.format = AV_PIX_FMT_NV12;
     frame.is_nv12 = true;
     frame.linesize_y = strides[0];
     frame.linesize_uv = strides[1];
@@ -36,7 +38,7 @@ bool NV12Converter::convert(const AVFrame* source, VideoFrame& output, int targe
     std::memset(frame.data + y_bytes, 0, AV_INPUT_BUFFER_PADDING_SIZE);
     std::memset(frame.data_uv + uv_bytes, 0, AV_INPUT_BUFFER_PADDING_SIZE);
     auto copy_plane = [](uint8_t* dst, int stride, const uint8_t* src, int source_stride, int rows) {
-        if (!src || std::abs(source_stride) < stride) return false;
+        if (!src || source_stride == INT_MIN || std::abs(source_stride) < stride) return false;
         for (int y = 0; y < rows; ++y)
             std::memcpy(dst + size_t(y) * stride, src + ptrdiff_t(y) * source_stride, stride);
         return true;
@@ -48,6 +50,7 @@ bool NV12Converter::convert(const AVFrame* source, VideoFrame& output, int targe
         const int chroma_width = (width + 1) / 2;
         if (!copy_plane(frame.data, strides[0], source->data[0], source->linesize[0], height) ||
             !source->data[1] || !source->data[2] ||
+            source->linesize[1] == INT_MIN || source->linesize[2] == INT_MIN ||
             std::abs(source->linesize[1]) < chroma_width || std::abs(source->linesize[2]) < chroma_width) return false;
         for (int y = 0; y < chroma_height; ++y) {
             const uint8_t* u = source->data[1] + ptrdiff_t(y) * source->linesize[1];
@@ -63,9 +66,14 @@ bool NV12Converter::convert(const AVFrame* source, VideoFrame& output, int targe
                                      static_cast<AVPixelFormat>(source->format), width, height,
                                      AV_PIX_FMT_NV12, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
         if (!scaler) return false;
-        const bool full = source->color_range == AVCOL_RANGE_JPEG || source->format == AV_PIX_FMT_YUVJ420P;
+        const bool full = source->color_range == AVCOL_RANGE_JPEG ||
+            source->format == AV_PIX_FMT_YUVJ420P || source->format == AV_PIX_FMT_YUVJ422P ||
+            source->format == AV_PIX_FMT_YUVJ444P || source->format == AV_PIX_FMT_YUVJ440P;
         const int matrix = source->colorspace == AVCOL_SPC_BT2020_NCL || source->colorspace == AVCOL_SPC_BT2020_CL
-            ? SWS_CS_BT2020 : source->colorspace == AVCOL_SPC_BT709 ? SWS_CS_ITU709 : SWS_CS_ITU601;
+            ? SWS_CS_BT2020
+            : (source->colorspace == AVCOL_SPC_BT709 ||
+               (source->colorspace == AVCOL_SPC_UNSPECIFIED && source->height > 576))
+                ? SWS_CS_ITU709 : SWS_CS_ITU601;
         const int* coefficients = sws_getCoefficients(matrix);
         sws_setColorspaceDetails(scaler, coefficients, full, coefficients, full, 0, 1 << 16, 1 << 16);
         // libswscale's plane arrays have four entries, even for two-plane NV12.

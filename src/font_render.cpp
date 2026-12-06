@@ -49,6 +49,7 @@ FontRenderer::~FontRenderer() {
 }
 
 std::shared_ptr<FontHandle> FontRenderer::load_font(const std::string& path, int size) {
+    size = std::max(1, size);
     std::string key = std::format("{}:{}", path, size);
     auto it = fonts.find(key);
     if (it != fonts.end()) {

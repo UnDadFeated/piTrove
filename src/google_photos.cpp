@@ -166,9 +166,15 @@ std::string GooglePhotosManager::create_picker() {
         std::lock_guard lock(status_mtx);
         if (state == "creating") state = "ready";
     };
+    struct CreatingGuard {
+        decltype(reset_creating)& fn;
+        bool armed = true;
+        ~CreatingGuard() { if (armed) fn(); }
+    } creating_guard{reset_creating, true};
     const auto token = access_token(config, &running);
-    if (generation() != expected_generation) return picker_status();
+    if (generation() != expected_generation) { creating_guard.armed = false; return picker_status(); }
     if (token.empty()) {
+        creating_guard.armed = false;
         reset_creating();
         return R"({"state":"unlinked"})";
     }
@@ -176,9 +182,10 @@ std::string GooglePhotosManager::create_picker() {
     const auto id = text_field(session, "id");
     const auto url = text_field(session, "pickerUri");
     if (id.empty() || id.size() > 4096 || !url.starts_with("https://photos.google.com/")) {
+        creating_guard.armed = false;
         reset_creating();
         if (!id.empty() && id.size() <= 4096)
-            picker_request("/sessions/" + http_protocol::url_encode(id), token, "DELETE");
+            picker_request("/sessions/" + http_protocol::url_encode(id), token, "DELETE", &running);
         return R"({"state":"authorization_failed"})";
     }
     const auto settings = session.contains("pollingConfig") ? session["pollingConfig"] : Json{};
@@ -192,6 +199,7 @@ std::string GooglePhotosManager::create_picker() {
         std::lock_guard lifecycle(lifecycle_mtx);
         if (generation() != expected_generation || !running.load()) {
             delete_session = true;
+            creating_guard.armed = false;
         } else {
             {
                 std::lock_guard lock(status_mtx);
@@ -199,6 +207,7 @@ std::string GooglePhotosManager::create_picker() {
                 state = "picking";
                 picker_url = url + "/autoclose";
             }
+            creating_guard.armed = false;
             if (!spawn_thread_safe(sync_thread, "google_photos_picker",
                                    [this, id, token, directory, interval, lifetime](std::stop_token stop) {
                     try {
@@ -217,7 +226,7 @@ std::string GooglePhotosManager::create_picker() {
         }
     }
     if (delete_session) {
-        picker_request("/sessions/" + http_protocol::url_encode(id), token, "DELETE");
+        picker_request("/sessions/" + http_protocol::url_encode(id), token, "DELETE", &running);
     }
     return picker_status();
 }
@@ -304,7 +313,12 @@ void GooglePhotosManager::import_selection(std::stop_token stop, const std::stri
                         constexpr uintmax_t reserve = 64ULL * 1024 * 1024;
                         const size_t budget = !ec && storage.available > reserve
                             ? std::min<uintmax_t>(storage.available - reserve, 512ULL * 1024 * 1024) : 0;
-                        if (budget && http_transfer::download(url, path, budget, &running, token)) ++count;
+                        bool dl_ok = budget && http_transfer::download(url, path, budget, &running, token);
+                        if (!dl_ok && budget && !stop.stop_requested() && running.load()) {
+                            refresh_token_if_needed(true);
+                            dl_ok = http_transfer::download(url, path, budget, &running, token);
+                        }
+                        if (dl_ok) ++count;
                         else ++errors;
                     }
                 }

@@ -14,3 +14,8 @@ build-test/
 /backups/
 /screenshots/
 /android/
+/chores-app/
+/subtitles/
+src/build/
+**/__pycache__/
+*.pyc

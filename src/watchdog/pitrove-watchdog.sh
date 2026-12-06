@@ -8,9 +8,11 @@ set -uo pipefail
 GATEWAY="${GATEWAY:-192.168.4.1}"
 INTERFACE="${INTERFACE:-wlan0}"
 CIFS_MOUNT="${CIFS_MOUNT:-/mnt/nas}"
+MEDIA_IS_MOUNT="${MEDIA_IS_MOUNT:-auto}"
 DOCKER_CONTAINER="${DOCKER_CONTAINER:-piTrove}"
 CIFS_REMOUNT_COOLDOWN="${CIFS_REMOUNT_COOLDOWN:-60}"
 LOG_FILE="${LOG_FILE:-/home/pi/piTrove/logs/pitrove-watchdog.log}"
+LOG_MAX_BYTES=2097152
 
 FAIL_COUNT=0
 MAX_FAIL=12          # 12 checks * 15 seconds = 180s (3 minutes) offline trigger
@@ -18,6 +20,7 @@ WAS_OFFLINE=false
 LAST_RECOVERY=-1
 NAS_FAILURES=0
 RECOVERY_FAILURES=0
+STARTING_TICKS=0
 NEXT_BIND_PROBE=0
 
 
@@ -26,12 +29,36 @@ log() {
         logger -t "pitrove-watchdog" "$@"
     fi
 
-    # Also write to local log file in logs/ folder if directory exists
+    # Also write to local log file in logs/ folder if directory exists (capped at 2 MiB)
     LOG_FILE="${LOG_FILE:-/home/pi/piTrove/logs/pitrove-watchdog.log}"
     LOG_DIR=${LOG_FILE%/*}
     if [ -d "$LOG_DIR" ]; then
+        if [ -f "$LOG_FILE" ]; then
+            local log_size=0
+            log_size=$(stat -c '%s' "$LOG_FILE" 2>/dev/null || echo 0)
+            if [[ "$log_size" =~ ^[0-9]+$ ]] && (( log_size >= LOG_MAX_BYTES )); then
+                mv -f -- "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || : > "$LOG_FILE" || true
+            fi
+        fi
         echo "$(date '+%Y-%m-%d %H:%M:%S') pitrove-watchdog: $*" >> "$LOG_FILE" || true
     fi
+}
+
+is_network_mount() {
+    case "${MEDIA_IS_MOUNT:-auto}" in
+        false|0|no) return 1 ;;
+        true|1|yes) return 0 ;;
+    esac
+    if [[ "$CIFS_MOUNT" == "/mnt/nas" ]]; then
+        return 0
+    fi
+    if command -v findmnt >/dev/null 2>&1 && findmnt --fstab --target "$CIFS_MOUNT" >/dev/null 2>&1; then
+        return 0
+    fi
+    if timeout -k 1 5 mountpoint -q "$CIFS_MOUNT" 2>/dev/null; then
+        return 0
+    fi
+    return 1
 }
 
 network_is_ok() {
@@ -54,12 +81,16 @@ network_is_ok() {
 # A dead CIFS session can leave the mount attached while reads hang (hard
 # mount), so a plain mount check is not enough — the timed read catches it.
 nas_is_healthy() {
-    timeout -k 1 5 mountpoint -q "$CIFS_MOUNT" 2>/dev/null || return 1
+    if is_network_mount; then
+        timeout -k 1 5 mountpoint -q "$CIFS_MOUNT" 2>/dev/null || return 1
+    else
+        [[ -d "$CIFS_MOUNT" ]] || return 1
+    fi
     timeout -k 1 10 ls -U "$CIFS_MOUNT" >/dev/null 2>&1
 }
 
 container_health() {
-    timeout -k 1 5 docker inspect --format='{{.State.Health.Status}}' "$DOCKER_CONTAINER" 2>/dev/null
+    timeout -k 1 5 docker inspect --format='{{if ne .State.Status "running"}}{{.State.Status}}{{else if .State.Health}}{{.State.Health.Status}}{{else}}running{{end}}' "$DOCKER_CONTAINER" 2>/dev/null
 }
 
 # The caller has already checked that the host NAS is readable.
@@ -76,6 +107,10 @@ container_bind_is_stale() {
 
 # Refresh only the media mount so recovery cannot mount other fstab entries.
 refresh_nas_mount() {
+    if ! is_network_mount; then
+        nas_is_healthy
+        return $?
+    fi
     log "Refreshing network storage mount at $CIFS_MOUNT."
     if timeout -k 1 5 mountpoint -q "$CIFS_MOUNT" 2>/dev/null; then
         timeout -k 1 5 umount -f -- "$CIFS_MOUNT" 2>/dev/null ||
@@ -138,10 +173,12 @@ recover_online() {
     else
         NAS_FAILURES=0
         health=$(container_health || true)
-        if [[ "$health" == unhealthy ]] ||
+        if [[ "$health" == unhealthy || "$health" == exited || "$health" == dead || "$health" == created ]] ||
            { [[ -z "$health" ]] && ! timeout -k 1 5 systemctl is-active --quiet piTrove.service 2>/dev/null; }; then
-            reason="piTrove is inactive or unhealthy."
-        elif [[ "$health" == healthy ]]; then
+            STARTING_TICKS=0
+            reason="piTrove is inactive or unhealthy (state: ${health:-missing})."
+        elif [[ "$health" == healthy || "$health" == running ]]; then
+            STARTING_TICKS=0
             if [[ "$WAS_OFFLINE" == true ]] || (( SECONDS >= NEXT_BIND_PROBE )); then
                 NEXT_BIND_PROBE=$((SECONDS + 300))
                 if container_bind_is_stale; then
@@ -157,6 +194,13 @@ recover_online() {
                 LAST_RECOVERY=-1
                 return
             fi
+        elif [[ "$health" == starting ]]; then
+            STARTING_TICKS=$((STARTING_TICKS + 1))
+            if (( STARTING_TICKS < 8 )); then
+                return
+            fi
+            STARTING_TICKS=0
+            reason="piTrove stayed in starting state too long."
         else
             return
         fi
@@ -175,13 +219,36 @@ recover_online() {
     LAST_RECOVERY=$SECONDS
 }
 
+load_wdog_conf() {
+    local conf_file="$1" line key val
+    [ -f "$conf_file" ] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        if [[ "$line" =~ ^[[:space:]]*([A-Z_]+)=(.*)$ ]]; then
+            key="${BASH_REMATCH[1]}"
+            val="${BASH_REMATCH[2]}"
+            if [[ "$val" =~ ^"(.*)"$ ]]; then
+                val="${BASH_REMATCH[1]}"
+            elif [[ "$val" =~ ^'(.*)'$ ]]; then
+                val="${BASH_REMATCH[1]}"
+            fi
+            case "$key" in
+                GATEWAY) GATEWAY="$val" ;;
+                INTERFACE) INTERFACE="$val" ;;
+                CIFS_MOUNT) CIFS_MOUNT="$val" ;;
+                MEDIA_IS_MOUNT) MEDIA_IS_MOUNT="$val" ;;
+                DOCKER_CONTAINER) DOCKER_CONTAINER="$val" ;;
+                CIFS_REMOUNT_COOLDOWN) CIFS_REMOUNT_COOLDOWN="$val" ;;
+                LOG_FILE) LOG_FILE="$val" ;;
+            esac
+        fi
+    done < "$conf_file"
+}
+
 main() {
-    # Source optional config override (installed by install.sh)
-    CONF_FILE="/etc/pitrove/wdog.conf"
-    if [ -f "$CONF_FILE" ]; then
-        # shellcheck source=/dev/null
-        source "$CONF_FILE"
-    fi
+    # Parse optional config override safely (never execute shell code from wdog.conf)
+    load_wdog_conf "/etc/pitrove/wdog.conf"
 
     if [[ ! "$CIFS_REMOUNT_COOLDOWN" =~ ^[1-9][0-9]{0,4}$ ]]; then
         CIFS_REMOUNT_COOLDOWN=60

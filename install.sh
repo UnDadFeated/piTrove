@@ -83,11 +83,11 @@ G_EXIT_CODE=0
 # ── Safe Read Function for Piped Execution ────────────────────────────────────
 safe_read() {
     if [[ -t 0 ]]; then
-        read "$@"
+        read "$@" || true
     elif { true < /dev/tty; } 2>/dev/null; then
-        read "$@" < /dev/tty
+        read "$@" < /dev/tty || true
     else
-        read "$@" < /dev/null
+        read "$@" < /dev/null || true
     fi
 }
 
@@ -239,7 +239,8 @@ fi
 if [[ "$PRIMARY_USER" == "root" ]]; then
     fail "Installer detected 'root'. Please run from a standard user account with sudo."
 fi
-PRIMARY_HOME="/home/$PRIMARY_USER"
+PRIMARY_HOME="$(getent passwd "$PRIMARY_USER" | cut -d: -f6 || true)"
+PRIMARY_HOME="${PRIMARY_HOME:-/home/$PRIMARY_USER}"
 info "Primary user: ${BOLD}${WHITE}$PRIMARY_USER${NC} (${CYAN}$PRIMARY_HOME${NC})"
 
 # OS check
@@ -494,15 +495,18 @@ if ! systemctl is-active --quiet ssh 2>/dev/null; then
     fi
 fi
 
-if [[ -f "/etc/ssh/sshd_config" ]]; then
+if [[ -d "/etc/ssh/sshd_config.d" ]]; then
+    info "Configuring SSH server-side keep-alives via sshd_config.d..."
+    printf 'ClientAliveInterval 60\nClientAliveCountMax 3\n' > /etc/ssh/sshd_config.d/99-pitrove-keepalive.conf
+    systemctl reload-or-restart ssh 2>/dev/null || true
+    ok "SSH keep-alives configured persistently (60s interval)"
+elif [[ -f "/etc/ssh/sshd_config" ]]; then
     info "Configuring SSH server-side keep-alives to prevent client/rclone idle dropouts..."
-    # Remove any existing ClientAliveInterval/ClientAliveCountMax lines to avoid duplicates
     sed -i '/^ClientAliveInterval/d' /etc/ssh/sshd_config
     sed -i '/^ClientAliveCountMax/d' /etc/ssh/sshd_config
-    # Add the keep-alive settings
     echo "ClientAliveInterval 60" >> /etc/ssh/sshd_config
     echo "ClientAliveCountMax 3" >> /etc/ssh/sshd_config
-    systemctl restart ssh 2>/dev/null || true
+    systemctl reload-or-restart ssh 2>/dev/null || true
     ok "SSH keep-alives configured persistently (60s interval)"
 fi
 
@@ -535,15 +539,15 @@ if [[ "$TOTAL_RAM_MB" -lt 3000 ]]; then
 fi
 
 if [[ -f "$BOOT_CFG" ]]; then
-    if ! grep -q "cma-" "$BOOT_CFG"; then
-        if ! grep -q "dtoverlay=vc4-kms-v3d" "$BOOT_CFG"; then
+    if ! grep -qE '^[[:space:]]*dtoverlay=vc4-kms-v3d[^#]*cma-' "$BOOT_CFG"; then
+        if ! grep -qE '^[[:space:]]*dtoverlay=vc4-kms-v3d([[:space:],]|$)' "$BOOT_CFG"; then
             echo "" >> "$BOOT_CFG"
             echo "# piTrove DRM/KMS Display Configuration (Pi 4/5/future)" >> "$BOOT_CFG"
             echo "dtoverlay=vc4-kms-v3d,cma-${CMA_SIZE}" >> "$BOOT_CFG"
             echo "gpu_mem=128" >> "$BOOT_CFG"
             ok "Configured vc4-kms-v3d overlay & cma-${CMA_SIZE} in $BOOT_CFG"
         else
-            sed -i "s/dtoverlay=vc4-kms-v3d.*/dtoverlay=vc4-kms-v3d,cma-${CMA_SIZE}/" "$BOOT_CFG"
+            sed -i -E "s|^([[:space:]]*dtoverlay=vc4-kms-v3d[^#]*)|\\1,cma-${CMA_SIZE}|" "$BOOT_CFG"
             ok "Updated vc4-kms-v3d overlay with cma-${CMA_SIZE} in $BOOT_CFG"
         fi
     else
@@ -583,11 +587,14 @@ if [[ -f "$CMD_FILE" ]]; then
         sed -i '1s/[[:space:]]*$/ cgroup_enable=memory/' "$CMD_FILE"
     fi
     if ! grep -q "brcmfmac.feature_disable" "$CMD_FILE"; then
-        sed -i 's/$/ brcmfmac.feature_disable=0x2282000 brcmfmac.roamoff=1/' "$CMD_FILE"
+        sed -i '1s/[[:space:]]*$/ brcmfmac.feature_disable=0x2282000/' "$CMD_FILE"
         ok "Added brcmfmac.feature_disable=0x2282000 to $CMD_FILE"
     else
-        sed -i 's/brcmfmac.feature_disable=0x[0-9a-fA-F]*/brcmfmac.feature_disable=0x2282000/' "$CMD_FILE"
+        sed -i '1s/brcmfmac.feature_disable=0x[0-9a-fA-F]*/brcmfmac.feature_disable=0x2282000/' "$CMD_FILE"
         ok "Updated brcmfmac.feature_disable=0x2282000 in $CMD_FILE"
+    fi
+    if ! grep -q "brcmfmac.roamoff=" "$CMD_FILE"; then
+        sed -i '1s/[[:space:]]*$/ brcmfmac.roamoff=1/' "$CMD_FILE"
     fi
 fi
 
@@ -701,7 +708,7 @@ if [[ ! -d "$PRIMARY_HOME/piTrove/.git" ]]; then
 else
     info "Repository exists. Updating source..."
     cd "$PRIMARY_HOME/piTrove"
-    CURRENT_BRANCH=$(sudo -u "$PRIMARY_USER" git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+    CURRENT_BRANCH=$(sudo -u "$PRIMARY_USER" git branch --show-current 2>/dev/null || echo "")
     if [[ "$CURRENT_BRANCH" != "$INSTALL_BRANCH" ]]; then
         info "Switching from branch '$CURRENT_BRANCH' to '$INSTALL_BRANCH'..."
         run_with_spinner "Fetching installation branches" sudo -u "$PRIMARY_USER" git fetch origin
@@ -734,6 +741,7 @@ ok "Legacy scripts and cron jobs cleaned up successfully"
 # ── Storage Selection & Verification Loop ──────────────────────────────────────
 while true; do
     USE_NAS=0
+    MEDIA_IS_MOUNT="true"
     SHARE_IP=""
     SHARE_MOUNT="/mnt/nas"
     SHARE_PATH=""
@@ -785,6 +793,7 @@ while true; do
             SHARE_PROTOCOL="cifs"
             ;;
         2)
+            MEDIA_IS_MOUNT="false"
             if [[ -n "$LOCAL_MEDIA_PATH" ]]; then
                 SHARE_MOUNT="$LOCAL_MEDIA_PATH"
                 info "Using local media path from environment: $SHARE_MOUNT"
@@ -792,6 +801,10 @@ while true; do
                 echo -n -e "   ${BOLD}${CYAN}▸ Local media directory [default: /mnt/media]:${NC} "
                 safe_read -r SHARE_MOUNT
                 SHARE_MOUNT="${SHARE_MOUNT:-/mnt/media}"
+            fi
+            if [[ ! "$SHARE_MOUNT" =~ ^/[A-Za-z0-9._/-]+$ || "$SHARE_MOUNT" == *..* ]]; then
+                warn "Invalid local media directory: '$SHARE_MOUNT'. Use an absolute path without spaces or special characters."
+                continue
             fi
             mkdir -p "$SHARE_MOUNT"
             ok "Local media directory initialized at $SHARE_MOUNT"
@@ -838,6 +851,18 @@ while true; do
     # ── NAS/Network Mount Setup ────────────────────────────────────────────────────
     NAS_MOUNT_SUCCESS=0
     if [[ "$USE_NAS" -eq 1 ]] || [[ "$storage_choice" == "3" ]]; then
+        if [[ ! "$SHARE_IP" =~ ^[A-Za-z0-9.-]+$ ]]; then
+            warn "Invalid server host/IP: '$SHARE_IP'."
+            continue
+        fi
+        if [[ -z "$SHARE_PATH" || ! "$SHARE_PATH" =~ ^[A-Za-z0-9._/-]+$ || "$SHARE_PATH" == *..* ]]; then
+            warn "Invalid share/export path: '$SHARE_PATH'."
+            continue
+        fi
+        if [[ ! "$SHARE_MOUNT" =~ ^/[A-Za-z0-9._/-]+$ || "$SHARE_MOUNT" == *..* ]]; then
+            warn "Invalid mount path: '$SHARE_MOUNT'."
+            continue
+        fi
         info "Configuring network service mount point..."
 
         # Check network connection
@@ -905,17 +930,14 @@ $SHARE_IP:$SHARE_PATH $SHARE_MOUNT $SHARE_PROTOCOL defaults,_netdev,timeo=10,ret
         }
         generate_fstab_line
 
-        # Clean old entries
-        sed -i '/# piTrove /d' /etc/fstab
-        sed -i '/# PiTrove /d' /etc/fstab
-        # Clean any existing mount entry to the same mount point to avoid duplicates
-        sed -i "\|[[:space:]]${SHARE_MOUNT}[[:space:]]|d" /etc/fstab 2>/dev/null || true
-        if [[ "$SHARE_PROTOCOL" == "cifs" ]]; then
-            ESCAPED_PATH=$(echo "${SHARE_PATH#/}" | sed 's/[\/]/\\&/g')
-            sed -i "/^\/\/${SHARE_IP}\/${ESCAPED_PATH}/d" /etc/fstab 2>/dev/null || true
-        else
-            sed -i "/^${SHARE_IP}:${SHARE_PATH}/d" /etc/fstab 2>/dev/null || true
-        fi
+        # Clean old entries safely without regex-escaping pitfalls
+        fstab_src="$( [[ "$SHARE_PROTOCOL" == "cifs" ]] && printf '//%s/%s' "$SHARE_IP" "${SHARE_PATH#/}" || printf '%s:%s' "$SHARE_IP" "$SHARE_PATH" )"
+        fstab_tmp=$(mktemp /etc/fstab.pitrove.XXXXXX)
+        awk -v mnt="$SHARE_MOUNT" -v src="$fstab_src" '
+            /# [pP]iTrove / { next }
+            NF >= 2 && ($2 == mnt || $1 == src) { next }
+            { print }
+        ' /etc/fstab > "$fstab_tmp" && mv "$fstab_tmp" /etc/fstab && chmod 644 /etc/fstab
 
         mkdir -p "$SHARE_MOUNT"
         echo "$FSTAB_LINE" >> /etc/fstab
@@ -1015,7 +1037,7 @@ $SHARE_IP:$SHARE_PATH $SHARE_MOUNT $SHARE_PROTOCOL defaults,_netdev,timeo=10,ret
         echo
         info "Verifying content access in target folder: ${BOLD}$SHARE_MOUNT${NC}"
         
-        file_list=$(ls -A "$SHARE_MOUNT" 2>/dev/null | head -n 10)
+        file_list=$(ls -A "$SHARE_MOUNT" 2>/dev/null | head -n 10 || true)
         
         if [[ -n "$file_list" ]]; then
             info "First few items detected (up to 10):"
@@ -1101,7 +1123,7 @@ info "Building piTrove Docker Container (compiling binary inside container)..."
 cd "$PRIMARY_HOME/piTrove"
 
 # Probe active DRM card
-PROBED_CARD=$(find /sys/class/drm/ -name "card*-*" -exec grep -q "^connected$" {}/status \; -print -quit | sed -E 's|.*/(card[0-9]+)-.*|\1|')
+PROBED_CARD=$(find /sys/class/drm/ -name "card*-*" -exec grep -q "^connected$" {}/status \; -print -quit 2>/dev/null | sed -E 's|.*/(card[0-9]+)-.*|\1|' || true)
 if [ -z "$PROBED_CARD" ]; then
     PROBED_CARD=$(ls /dev/dri/card* 2>/dev/null | head -1 | xargs basename 2>/dev/null || true)
 fi
@@ -1124,7 +1146,7 @@ echo "MEDIA_DIR=$SHARE_MOUNT" >> .env
         echo "PITROVE_MEMORY_LIMIT=768m"
     fi
     for group in video render input audio; do
-        gid=$(getent group "$group" | cut -d: -f3)
+        gid=$(getent group "$group" | cut -d: -f3 || true)
         if [[ -n "$gid" ]]; then echo "PITROVE_${group^^}_GID=$gid"; fi
     done
 } >> .env
@@ -1199,7 +1221,7 @@ for raw in sys.argv[1:]:
             continue
         if section == "remote" and re.match(r"^api_key\s*=", s):
             val = s.split("=", 1)[1].strip()
-            if val.startswith(""") or val.startswith("'"):
+            if val.startswith(('"', "'")):
                 q = val[0]
                 end = val.find(q, 1)
                 val = val[1:end] if end != -1 else val[1:]
@@ -1379,13 +1401,14 @@ ok "'pitrove' CLI command wrapper successfully installed at /usr/local/bin/pitro
 # ── Network Watchdog Service (External to Docker) ──────────────────────────────
 info "Installing piTrove network watchdog service..."
 mkdir -p /etc/pitrove
-cat << EOF > /etc/pitrove/wdog.conf
-GATEWAY="$PROBED_GATEWAY"
-INTERFACE="$PROBED_INTERFACE"
-CIFS_MOUNT="$SHARE_MOUNT"
-DOCKER_CONTAINER="piTrove"
-CIFS_REMOUNT_COOLDOWN=60
-EOF
+{
+    printf 'GATEWAY="%s"\n' "$PROBED_GATEWAY"
+    printf 'INTERFACE="%s"\n' "$PROBED_INTERFACE"
+    printf 'CIFS_MOUNT="%s"\n' "$SHARE_MOUNT"
+    printf 'MEDIA_IS_MOUNT="%s"\n' "${MEDIA_IS_MOUNT:-true}"
+    printf 'DOCKER_CONTAINER="piTrove"\n'
+    printf 'CIFS_REMOUNT_COOLDOWN=60\n'
+} > /etc/pitrove/wdog.conf
 
 # Copy watchdog script
 cp "$PRIMARY_HOME/piTrove/src/watchdog/pitrove-watchdog.sh" /usr/local/bin/pitrove-watchdog.sh
@@ -1456,8 +1479,8 @@ info "Waiting for background container to start..."
 
 container_ready=0
 while [[ $wait_count -lt $max_wait ]]; do
-    container_status=$(docker inspect --format="{{.State.Status}}" piTrove 2>/dev/null || echo "")
-    if [[ "$container_status" == "running" || "$container_status" == "healthy" ]]; then
+    container_status=$(docker inspect --format="{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" piTrove 2>/dev/null || echo "")
+    if [[ "$container_status" == "healthy" || "$container_status" == "running" ]]; then
         container_ready=1
         break
     fi
@@ -1489,8 +1512,8 @@ next_action="${next_action:-1}"
 if [[ "$next_action" == "1" ]]; then
     echo
     if [[ $container_ready -eq 0 ]]; then
-        container_status=$(docker inspect --format="{{.State.Status}}" piTrove 2>/dev/null || echo "")
-        if [[ "$container_status" == "running" || "$container_status" == "healthy" ]]; then
+        container_status=$(docker inspect --format="{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" piTrove 2>/dev/null || echo "")
+        if [[ "$container_status" == "healthy" || "$container_status" == "running" ]]; then
             container_ready=1
         fi
     fi
@@ -1517,7 +1540,7 @@ stty sane 2>/dev/null || true
 tput cnorm 2>/dev/null || true
 echo
 ok "Installation & setup completed cleanly."
-exit 0
+exit "${G_EXIT_CODE:-0}"
 
 
 # ── Ordered Next-Steps Checklist ────────────────────────────────────────────────

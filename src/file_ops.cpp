@@ -33,8 +33,16 @@ int publish(const std::filesystem::path& source, const std::filesystem::path& de
         return 0;
     int error = errno;
     if (error != ENOSYS && error != EINVAL && error != EOPNOTSUPP) return error;
-    if (link(source.c_str(), destination.c_str()) == 0)
-        return unlink(source.c_str()) == 0 ? 0 : errno;
+    if (link(source.c_str(), destination.c_str()) == 0) {
+        if (unlink(source.c_str()) == 0) return 0;
+        const int unlink_err = errno;
+        struct stat src_st{}, dst_st{};
+        if (lstat(source.c_str(), &src_st) == 0 && lstat(destination.c_str(), &dst_st) == 0 &&
+            src_st.st_dev == dst_st.st_dev && src_st.st_ino == dst_st.st_ino) {
+            unlink(destination.c_str());
+        }
+        return unlink_err;
+    }
     error = errno;
     if (error != ENOSYS && error != EINVAL && error != EOPNOTSUPP && error != EPERM) return error;
     // Filesystems such as CIFS nounix support neither RENAME_NOREPLACE nor hard links.
@@ -69,8 +77,14 @@ int copy_across_filesystems(const std::filesystem::path& source, const std::file
         error = ESTALE;
     close(input);
     const timespec times[]{before.st_atim, before.st_mtim};
-    if (!error && (fchmod(output, before.st_mode & 0777) != 0 || futimens(output, times) != 0 || fsync(output) != 0))
-        error = errno;
+    if (!error) {
+        auto metadata_unsupported = [](int e) {
+            return e == EPERM || e == EOPNOTSUPP || e == ENOSYS || e == EINVAL;
+        };
+        if (fchmod(output, before.st_mode & 0777) != 0 && !metadata_unsupported(errno)) error = errno;
+        if (!error && futimens(output, times) != 0 && !metadata_unsupported(errno)) error = errno;
+        if (!error && fsync(output) != 0) error = errno;
+    }
     if (close(output) != 0 && !error) error = errno;
     if (!error) error = publish(temporary, destination);
     unlink(temporary.c_str());
@@ -99,13 +113,12 @@ bool write_file_atomic(const std::string& path, const std::string& contents) {
     std::string pattern = path + ".tmp.XXXXXX";
     std::vector<char> name(pattern.begin(), pattern.end());
     name.push_back('\0');
-    int fd = mkstemp(name.data()); // O_EXCL, mode 0600; never follows a stale .tmp symlink.
+    int fd = mkostemp(name.data(), O_CLOEXEC); // O_EXCL, mode 0600; never follows a stale .tmp symlink.
     if (fd < 0) return false;
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
     struct stat existing{};
     bool ok = true;
     // Keep the existing owner's access when running as root on a host bind mount.
-    if (geteuid() == 0 && stat(path.c_str(), &existing) == 0) {
+    if (geteuid() == 0 && lstat(path.c_str(), &existing) == 0 && S_ISREG(existing.st_mode)) {
         ok = fchown(fd, existing.st_uid, existing.st_gid) == 0;
     }
 

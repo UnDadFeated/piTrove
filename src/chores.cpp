@@ -147,6 +147,7 @@ Result Store::mutate(const char* sql, const std::vector<std::string>& fields, in
 }
 Result Store::save_person(Person p) {
     std::lock_guard lock(mutex);
+    if (!db) return bad(Code::unavailable,"Chore storage is unavailable");
     if (p.id<0 || !text(p.name,80) || !color(p.color)) return bad(Code::invalid,"Enter a name (up to 80 characters) and a valid color");
     if (p.id && std::none_of(cached.people.begin(),cached.people.end(),[&](auto& v){return v.id==p.id;})) return bad(Code::not_found,"Person no longer exists");
     if (!p.id && cached.people.size()>=64) return bad(Code::conflict,"The household has reached its 64-person limit");
@@ -154,12 +155,16 @@ Result Store::save_person(Person p) {
 }
 Result Store::delete_person(int64_t id) {
     std::lock_guard lock(mutex);
+    if (!db) return bad(Code::unavailable,"Chore storage is unavailable");
+    if (id<=0) return bad(Code::invalid,"Invalid person id");
     if (std::none_of(cached.people.begin(),cached.people.end(),[&](auto& v){return v.id==id;})) return bad(Code::not_found,"Person no longer exists");
     if (std::any_of(cached.chores.begin(),cached.chores.end(),[&](auto& v){return v.person_id==id;})) return bad(Code::conflict,"Reassign or delete this person's chores first");
     return mutate("DELETE FROM people WHERE id=?",{std::to_string(id)},id);
 }
 Result Store::save_chore(Chore c, int64_t expected_revision) {
     std::lock_guard lock(mutex);
+    if (!db) return bad(Code::unavailable,"Chore storage is unavailable");
+    if (expected_revision<0) return bad(Code::invalid,"Invalid chore revision");
     if (c.id<0 || !text(c.title,160) || (c.repeat!="daily" && c.repeat!="once") || (c.repeat=="once" && !valid_date(c.date)) || (!c.time.empty() && !valid_time(c.time))) return bad(Code::invalid,"Enter a chore, a valid schedule/date, and an optional time");
     if (c.repeat=="daily") c.date.clear();
     if (std::none_of(cached.people.begin(),cached.people.end(),[&](auto& p){return p.id==c.person_id;})) return bad(Code::invalid,"Choose an existing person for this chore");
@@ -180,11 +185,15 @@ Result Store::save_chore(Chore c, int64_t expected_revision) {
 }
 Result Store::delete_chore(int64_t id) {
     std::lock_guard lock(mutex);
+    if (!db) return bad(Code::unavailable,"Chore storage is unavailable");
+    if (id<=0) return bad(Code::invalid,"Invalid chore id");
     if (std::none_of(cached.chores.begin(),cached.chores.end(),[&](auto& v){return v.id==id;})) return bad(Code::not_found,"Chore no longer exists");
     return mutate("DELETE FROM chores WHERE id=?",{std::to_string(id)},id);
 }
 Result Store::set_completed(int64_t id, const std::string& date, bool completed, std::string_view today) {
     std::lock_guard lock(mutex);
+    if (!db) return bad(Code::unavailable,"Chore storage is unavailable");
+    if (id<=0) return bad(Code::invalid,"Invalid chore id");
     auto it=std::find_if(cached.chores.begin(),cached.chores.end(),[&](auto& c){return c.id==id;});
     if (it==cached.chores.end()) return bad(Code::not_found,"Chore no longer exists");
     if (!valid_date(date) || (it->repeat=="once" && date!=it->date)) return bad(Code::invalid,"Completion date must match the chore occurrence");

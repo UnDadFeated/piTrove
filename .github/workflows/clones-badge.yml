@@ -11,7 +11,7 @@ jobs:
   update:
     permissions:
       contents: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -35,14 +35,16 @@ jobs:
 
       - name: Update badge JSON
         if: steps.clones.outputs.count != 'skip'
+        env:
+          CLONES_COUNT: ${{ steps.clones.outputs.count }}
         run: |
           mkdir -p .github
-          # Nested double quotes inside echo "..." were stripped, writing {clones:42}
-          # (invalid JSON). printf emits valid JSON.
-          printf '{"clones":%s}\n' "${{ steps.clones.outputs.count }}" > .github/clones.json
+          printf '{"clones":%s}\n' "$CLONES_COUNT" > .github/clones.json
 
       - name: Commit if changed
         if: steps.clones.outputs.count != 'skip'
+        env:
+          CLONES_COUNT: ${{ steps.clones.outputs.count }}
         run: |
           git config user.name "piTrove Bot"
           git config user.email "bot@pitrove.app"
@@ -51,5 +53,5 @@ jobs:
             git commit -m "Update clones badge"
             git push
           else
-            echo "No change — count is still ${{ steps.clones.outputs.count }}"
+            echo "No change — count is still $CLONES_COUNT"
           fi

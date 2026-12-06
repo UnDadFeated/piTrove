@@ -45,6 +45,15 @@ static fs::path select_local_storage_dir() {
     return fs::path("/tmp");
 }
 
+static std::string hash_path_hex(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out(16, '0');
+    for (int i = 15; i >= 0; --i) { out[i] = hex[h & 0xF]; h >>= 4; }
+    return out;
+}
+
 static bool acquire_organizer_lock(const fs::path& journal_path, int& out_fd) {
     out_fd = open(journal_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (out_fd >= 0) {
@@ -53,8 +62,12 @@ static bool acquire_organizer_lock(const fs::path& journal_path, int& out_fd) {
         close(out_fd);
         out_fd = -1;
         if (err != EOPNOTSUPP && err != ENOLCK && err != ENOSYS) return false;
+    } else {
+        const int err = errno;
+        // Reject symlinks (ELOOP) and real filesystem/permission failures instead of bypassing to local lock.
+        if (err != EROFS && err != EOPNOTSUPP && err != ENOSYS && err != ENOLCK) return false;
     }
-    const fs::path local_lock = select_local_storage_dir() / ".pitrove-organizer.lock";
+    const fs::path local_lock = select_local_storage_dir() / (".pitrove-organizer-" + hash_path_hex(journal_path.string()) + ".lock");
     out_fd = open(local_lock.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (out_fd < 0) return false;
     if (flock(out_fd, LOCK_EX | LOCK_NB) != 0) {
@@ -129,7 +142,7 @@ bool organize_media_archive(const std::string& root_dir, bool in_place,
     // Keep SQLite undo journal & advisory lock on local storage when organizing network mounts
     // (CIFS/NFS) so nounix/locking quirks cannot abort or corrupt the journal.
     const auto journal_path = is_network_filesystem(root)
-        ? (select_local_storage_dir() / ".pitrove-organizer.sqlite3")
+        ? (select_local_storage_dir() / (".pitrove-organizer-" + hash_path_hex(root.string()) + ".sqlite3"))
         : (root / ".pitrove-organizer.sqlite3");
     int journal_fd = -1;
     if (!acquire_organizer_lock(journal_path, journal_fd)) {
@@ -140,6 +153,7 @@ bool organize_media_archive(const std::string& root_dir, bool in_place,
     sqlite3* database = nullptr;
     const int opened = sqlite3_open_v2(journal_path.c_str(), &database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> journal(database, sqlite3_close);
+    if (opened == SQLITE_OK) sqlite3_busy_timeout(database, 5000);
     if (opened != SQLITE_OK || sqlite3_exec(database,
         "PRAGMA synchronous=FULL;"
         "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
@@ -189,7 +203,9 @@ bool organize_media_archive(const std::string& root_dir, bool in_place,
                 it.disable_recursion_pending();
                 continue;
             }
-            if (!fs::is_regular_file(entry.symlink_status())) continue;
+            std::error_code st_ec;
+            const auto st = entry.symlink_status(st_ec);
+            if (st_ec || !fs::is_regular_file(st)) continue;
 
             fs::path src_path = entry.path();
             std::string ext = src_path.extension().string();
@@ -272,6 +288,10 @@ bool organize_media_archive(const std::string& root_dir, bool in_place,
             reserved_destinations.insert(dest_path.lexically_normal().string());
             moves_to_perform.push_back({src_path, dest_dir, dest_path});
         }
+        if (iter_ec) {
+            std::cerr << "WARNING: Filesystem scan encountered an error in " << root_dir << ": " << iter_ec.message() << "\n";
+            error_count++;
+        }
     } catch (const std::exception& e) {
         std::cerr << "ERROR: Failed during filesystem scan: " << e.what() << "\n";
         return false;
@@ -315,7 +335,9 @@ bool organize_media_archive(const std::string& root_dir, bool in_place,
             const auto journal_id = sqlite3_last_insert_rowid(database);
             std::error_code rename_ec;
             if (!move_without_replace(op.src, op.dest, rename_ec)) {
-                if (fs::exists(op.src, ec) && !ec) {
+                std::error_code dst_ec;
+                const bool dst_exists = fs::exists(op.dest, dst_ec) && !dst_ec;
+                if (fs::exists(op.src, ec) && !ec && !dst_exists) {
                     sqlite3_stmt* remove = nullptr;
                     if (sqlite3_prepare_v2(database, "DELETE FROM moves WHERE id=?", -1, &remove, nullptr) == SQLITE_OK) {
                         sqlite3_bind_int64(remove, 1, journal_id);
@@ -359,7 +381,8 @@ bool organize_media_archive(const std::string& root_dir, bool in_place,
 
 bool undo_organize(const std::string& journal_path) {
     std::error_code error;
-    if (!fs::is_regular_file(journal_path, error) || error) return false;
+    const auto jst = fs::symlink_status(journal_path, error);
+    if (error || !fs::is_regular_file(jst)) return false;
     int fd = -1;
     if (!acquire_organizer_lock(journal_path, fd)) return false;
     struct JournalLock { int fd; ~JournalLock() { if (fd >= 0) close(fd); } } lock{fd};
@@ -367,6 +390,8 @@ bool undo_organize(const std::string& journal_path) {
     const auto result = sqlite3_open_v2(journal_path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr);
     const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> journal(db, sqlite3_close);
     if (result != SQLITE_OK) return false;
+    sqlite3_busy_timeout(db, 5000);
+    sqlite3_exec(db, "PRAGMA synchronous=FULL;", nullptr, nullptr, nullptr);
     fs::path root_candidate = fs::absolute(journal_path).parent_path();
     {
         sqlite3_stmt* meta_stmt = nullptr;
@@ -401,6 +426,7 @@ bool undo_organize(const std::string& journal_path) {
     sqlite3_stmt* remove = nullptr;
     if (sqlite3_prepare_v2(db, "DELETE FROM moves WHERE id=?", -1, &remove, nullptr) != SQLITE_OK) return false;
     const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> deletion(remove, sqlite3_finalize);
+    const bool net_fs = is_network_filesystem(root);
     bool complete = true;
     for (const auto& row : rows) {
         const auto dest = (root / row.new_path).lexically_normal();
@@ -411,10 +437,12 @@ bool undo_organize(const std::string& journal_path) {
         if (paths_valid && !source.parent_path().empty()) {
             fs::create_directories(source.parent_path(), dir_error);
         }
-        if (!paths_valid || dir_error ||
-            lstat(dest.c_str(), &current) != 0 || !S_ISREG(current.st_mode) ||
-            (has_identity && (current.st_dev != row.dev || current.st_ino != row.inode)) ||
-            !move_without_replace(dest, source, error)) {
+        const bool stat_ok = paths_valid && !dir_error &&
+            lstat(dest.c_str(), &current) == 0 && S_ISREG(current.st_mode);
+        const bool id_mismatch = has_identity && (net_fs
+            ? (row.inode != 0 && current.st_ino != row.inode)
+            : (current.st_dev != row.dev || current.st_ino != row.inode));
+        if (!stat_ok || id_mismatch || !move_without_replace(dest, source, error)) {
             g_logger.warn("Organizer: retained undo entry for {}", row.new_path.string());
             complete = false;
             continue;

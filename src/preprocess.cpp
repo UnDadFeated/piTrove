@@ -18,8 +18,15 @@
 #include <memory>
 #include <fstream>
 #include <unordered_map>
+#include <cmath>
+#include <cerrno>
+#include <cstring>
+extern "C" {
+#include <libavutil/display.h>
+}
 #include "video_input.h"
 
+static std::mutex g_preprocess_lifecycle_mtx;
 static std::jthread g_preprocess_thread;
 static std::atomic<bool> g_preprocess_running{false};
 static std::atomic<bool> g_preprocess_finished{true};
@@ -27,34 +34,127 @@ static std::atomic<int> g_metadata_workers{0};
 static constexpr int MAX_METADATA_WORKERS = 2;
 struct MetadataSlot { ~MetadataSlot() { g_metadata_workers.fetch_sub(1); } };
 
-static bool get_image_metadata_fast(const std::string& path, int& out_w, int& out_h, int& out_exif, int& out_is_camera, int64_t& out_creation_time, double& out_lat, double& out_lon, bool& out_has_gps) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return false;
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        ::close(fd);
-        return false;
+enum class ProbeStatus { Ok, PermanentFailure, TransientIoError };
+
+static bool is_transient_errno(int e) {
+    return e == EIO || e == ESTALE || e == ETIMEDOUT || e == EHOSTDOWN || e == EHOSTUNREACH ||
+           e == ENETDOWN || e == ENETUNREACH || e == ECONNRESET || e == EAGAIN || e == ENOMEM || e == ECANCELED;
+}
+
+static bool read_exact_fd(int fd, uint8_t* dst, size_t len, int& out_err) {
+    size_t got = 0;
+    while (got < len) {
+        const ssize_t n = ::read(fd, dst + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            out_err = errno;
+            return false;
+        }
+        if (n == 0) { out_err = 0; return false; }
+        got += static_cast<size_t>(n);
     }
-    std::vector<uint8_t> buffer(256 * 1024);
+    return true;
+}
+
+// Fast marker scan for JPEGs with >256KB APPn depth/XMP blocks before SOF0.
+static bool scan_jpeg_sof_fd(int fd, off_t file_size, int& out_w, int& out_h, int& out_err) {
+    out_err = 0;
+    if (::lseek(fd, 0, SEEK_SET) < 0) { out_err = errno; return false; }
+    uint8_t soi[2]{};
+    if (!read_exact_fd(fd, soi, 2, out_err) || soi[0] != 0xFF || soi[1] != 0xD8) return false;
+    off_t pos = 2;
+    for (int iter = 0; iter < 512 && pos < file_size; ++iter) {
+        uint8_t b = 0;
+        do {
+            if (!read_exact_fd(fd, &b, 1, out_err)) return false;
+            ++pos;
+        } while (b != 0xFF && pos < file_size);
+        if (b != 0xFF) return false;
+        do {
+            if (!read_exact_fd(fd, &b, 1, out_err)) return false;
+            ++pos;
+        } while (b == 0xFF && pos < file_size);
+        const uint8_t marker = b;
+        if (marker == 0xD9 || marker == 0xDA) return false; // EOI or SOS before SOF
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue; // standalone
+        uint8_t len_be[2]{};
+        if (!read_exact_fd(fd, len_be, 2, out_err)) return false;
+        pos += 2;
+        const size_t seg_len = (static_cast<size_t>(len_be[0]) << 8) | len_be[1];
+        if (seg_len < 2) return false;
+        const bool is_sof = (marker >= 0xC0 && marker <= 0xCF) &&
+                            marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
+        if (is_sof) {
+            if (seg_len < 7) return false;
+            uint8_t sof[5]{};
+            if (!read_exact_fd(fd, sof, 5, out_err)) return false;
+            const int h = (static_cast<int>(sof[1]) << 8) | sof[2];
+            const int w = (static_cast<int>(sof[3]) << 8) | sof[4];
+            if (w > 0 && h > 0) { out_w = w; out_h = h; return true; }
+            return false;
+        }
+        const off_t skip = static_cast<off_t>(seg_len - 2);
+        if (pos + skip > file_size) return false;
+        if (::lseek(fd, skip, SEEK_CUR) < 0) { out_err = errno; return false; }
+        pos += skip;
+    }
+    return false;
+}
+
+static ProbeStatus get_image_metadata_fast(const std::string& path, int& out_w, int& out_h, int& out_exif, int& out_is_camera, int64_t& out_creation_time, double& out_lat, double& out_lon, bool& out_has_gps) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return is_transient_errno(errno) ? ProbeStatus::TransientIoError : ProbeStatus::PermanentFailure;
+    struct FdGuard { int fd; ~FdGuard() { if (fd >= 0) ::close(fd); } } guard{fd};
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        return is_transient_errno(errno) ? ProbeStatus::TransientIoError : ProbeStatus::PermanentFailure;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0) return ProbeStatus::PermanentFailure;
+
+    constexpr size_t initial_cap = 256 * 1024;
+    std::vector<uint8_t> buffer(std::min<size_t>(static_cast<size_t>(st.st_size), initial_cap));
     size_t got = 0;
     while (got < buffer.size()) {
         const ssize_t n = ::read(fd, buffer.data() + got, buffer.size() - got);
         if (n < 0) {
             if (errno == EINTR) continue;
-            ::close(fd);
-            return false;
+            return is_transient_errno(errno) ? ProbeStatus::TransientIoError : ProbeStatus::PermanentFailure;
         }
         if (n == 0) break;
         got += static_cast<size_t>(n);
     }
-    ::close(fd);
     buffer.resize(got);
-    if (buffer.empty()) return false;
+    if (buffer.empty()) return ProbeStatus::PermanentFailure;
 
     int w = 0, h = 0;
-    if (!ImageLoader::image_dimensions(buffer, w, h)) {
-        return false;
+    bool have_dims = ImageLoader::image_dimensions(buffer, w, h);
+    if (!have_dims && static_cast<off_t>(got) < st.st_size) {
+        if (buffer.size() >= 2 && buffer[0] == 0xFF && buffer[1] == 0xD8) {
+            int scan_err = 0;
+            have_dims = scan_jpeg_sof_fd(fd, st.st_size, w, h, scan_err);
+            if (!have_dims && is_transient_errno(scan_err)) return ProbeStatus::TransientIoError;
+        } else {
+            // Non-JPEG with late header (e.g. EOF-IFD TIFF or mdat-first HEIF): bounded retry up to 4 MB
+            const size_t retry_cap = std::min<size_t>(static_cast<size_t>(st.st_size), 4 * 1024 * 1024);
+            if (retry_cap > buffer.size()) {
+                buffer.resize(retry_cap);
+                while (got < retry_cap) {
+                    const ssize_t n = ::read(fd, buffer.data() + got, retry_cap - got);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        return is_transient_errno(errno) ? ProbeStatus::TransientIoError : ProbeStatus::PermanentFailure;
+                    }
+                    if (n == 0) break;
+                    got += static_cast<size_t>(n);
+                }
+                buffer.resize(got);
+                have_dims = ImageLoader::image_dimensions(buffer, w, h);
+            }
+        }
     }
+    if (!have_dims) return ProbeStatus::PermanentFailure;
+
     ImageMetadata meta = ImageLoader::read_metadata_from_memory(buffer);
     const bool swap_dimensions = meta.rotation >= 5 && meta.rotation <= 8;
     out_w = swap_dimensions ? h : w;
@@ -65,16 +165,18 @@ static bool get_image_metadata_fast(const std::string& path, int& out_w, int& ou
     out_lat = meta.latitude;
     out_lon = meta.longitude;
     out_has_gps = meta.has_gps;
-    return true;
+    return ProbeStatus::Ok;
 }
 
-static bool get_video_metadata(const std::string& path, int& out_w, int& out_h, double& out_duration) {
+static ProbeStatus get_video_metadata(const std::string& path, int& out_w, int& out_h, double& out_duration) {
     AVFormatContext* context = avformat_alloc_context();
-    if (!context) return false;
+    if (!context) return ProbeStatus::TransientIoError;
     struct Input {
         AVFormatContext*& context;
         ~Input() { avformat_close_input(&context); }
     } input{context};
+    context->probesize = 500000;
+    context->max_analyze_duration = 1000000;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
     context->interrupt_callback = {
         [](void* data) -> int {
@@ -83,14 +185,41 @@ static bool get_video_metadata(const std::string& path, int& out_w, int& out_h, 
         }, &deadline
     };
     const int opened = open_local_video_input(&context, path.c_str());
-    if (opened < 0 || avformat_find_stream_info(context, nullptr) < 0) return false;
+    if (opened < 0) {
+        if (opened == AVERROR_EXIT || std::chrono::steady_clock::now() >= deadline ||
+            is_transient_errno(AVUNERROR(opened))) {
+            return ProbeStatus::TransientIoError;
+        }
+        return ProbeStatus::PermanentFailure;
+    }
+    const int info_rc = avformat_find_stream_info(context, nullptr);
+    if (info_rc < 0) {
+        if (info_rc == AVERROR_EXIT || std::chrono::steady_clock::now() >= deadline ||
+            is_transient_errno(AVUNERROR(info_rc))) {
+            return ProbeStatus::TransientIoError;
+        }
+        return ProbeStatus::PermanentFailure;
+    }
     const int video = av_find_best_stream(context, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-    if (video < 0) return false;
-    const AVCodecParameters* stream = context->streams[video]->codecpar;
-    out_w = stream->width;
-    out_h = stream->height;
-    out_duration = context->duration > 0 ? static_cast<double>(context->duration) / AV_TIME_BASE : 0.0;
-    return out_w > 0 && out_h > 0;
+    if (video < 0) return ProbeStatus::PermanentFailure;
+    const AVStream* vs = context->streams[video];
+    const AVCodecParameters* stream = vs->codecpar;
+    int w = stream->width;
+    int h = stream->height;
+    if (const auto* display = av_packet_side_data_get(stream->coded_side_data,
+            stream->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+        display && display->size >= sizeof(int32_t) * 9) {
+        const double angle = std::abs(std::remainder(-av_display_rotation_get(reinterpret_cast<const int32_t*>(display->data)), 360.0));
+        if (angle > 45.0 && angle < 135.0) std::swap(w, h);
+    }
+    out_w = w;
+    out_h = h;
+    double dur = context->duration > 0 ? static_cast<double>(context->duration) / AV_TIME_BASE : 0.0;
+    if (dur <= 0.0 && vs->duration > 0 && vs->time_base.num > 0 && vs->time_base.den > 0) {
+        dur = static_cast<double>(vs->duration) * av_q2d(vs->time_base);
+    }
+    out_duration = std::max(0.0, dur);
+    return (out_w > 0 && out_h > 0) ? ProbeStatus::Ok : ProbeStatus::PermanentFailure;
 }
 
 static std::vector<std::pair<std::string, std::string>> fetch_preprocess_batch(const std::string& after_path) {
@@ -145,6 +274,10 @@ static void preprocess_loop(std::stop_token stop) {
     };
 
     while (g_preprocess_running.load() && g_running.load()) {
+        if (g_metadata_workers.load() >= MAX_METADATA_WORKERS) {
+            sleep_backoff();
+            continue;
+        }
         auto batch = fetch_preprocess_batch(cursor);
         if (batch.empty()) {
             const bool wrapped = !cursor.empty();
@@ -156,11 +289,6 @@ static void preprocess_loop(std::stop_token stop) {
             if (!wrapped || !had_progress) {
                 sleep_backoff();
             }
-            continue;
-        }
-
-        if (g_metadata_workers.load() >= MAX_METADATA_WORKERS) {
-            sleep_backoff();
             continue;
         }
         g_logger.info("Preprocess: Found {} items needing preprocessing. Processing...", batch.size());
@@ -196,7 +324,7 @@ static void preprocess_loop(std::stop_token stop) {
 
             struct PreprocessResult {
                 std::atomic<bool> done{false};
-                bool success{false};
+                ProbeStatus status{ProbeStatus::PermanentFailure};
                 MediaItem item;
             };
             auto pr = std::make_shared<PreprocessResult>();
@@ -218,7 +346,8 @@ static void preprocess_loop(std::stop_token stop) {
                     int64_t creation = 0;
                     double lat = 0.0, lon = 0.0;
                     bool has_gps = false;
-                    if (get_image_metadata_fast(path, w, h, exif, is_camera, creation, lat, lon, has_gps)) {
+                    pr->status = get_image_metadata_fast(path, w, h, exif, is_camera, creation, lat, lon, has_gps);
+                    if (pr->status == ProbeStatus::Ok) {
                         pr->item.width = w;
                         pr->item.height = h;
                         pr->item.exif_rotation = exif;
@@ -227,19 +356,18 @@ static void preprocess_loop(std::stop_token stop) {
                         pr->item.latitude = lat;
                         pr->item.longitude = lon;
                         pr->item.has_gps = has_gps;
-                        pr->success = true;
                     }
                 } else if (type == "video") {
                     int w = 0, h = 0;
                     double dur = 0.0;
-                    if (get_video_metadata(path, w, h, dur)) {
+                    pr->status = get_video_metadata(path, w, h, dur);
+                    if (pr->status == ProbeStatus::Ok) {
                         pr->item.width = w;
                         pr->item.height = h;
                         pr->item.duration = dur;
-                        pr->success = true;
                     }
                 }
-                } catch (...) { pr->success = false; }
+                } catch (...) { pr->status = ProbeStatus::PermanentFailure; }
                 pr->done.store(true);
             })) {
                 t.detach();
@@ -257,8 +385,12 @@ static void preprocess_loop(std::stop_token stop) {
             }
 
             if (pr->done.load()) {
-                if (pr->success) {
+                if (pr->status == ProbeStatus::Ok) {
                     processed.push_back(std::move(pr->item));
+                } else if (pr->status == ProbeStatus::TransientIoError) {
+                    g_logger.debug("Preprocess: Transient I/O error probing '{}'; deferring.", path);
+                    defer_path(path);
+                    deferred_any = true;
                 } else {
                     g_logger.warn("Preprocess: Metadata probe failed for '{}'.", path);
                     completed_without_metadata.push_back(path);
@@ -289,7 +421,9 @@ static void preprocess_loop(std::stop_token stop) {
 }
 
 void start_preprocess_worker() {
+    std::lock_guard lifecycle(g_preprocess_lifecycle_mtx);
     if (g_preprocess_running.load()) return;
+    if (g_preprocess_thread.joinable()) g_preprocess_thread.join();
     g_preprocess_running.store(true);
     g_preprocess_finished.store(false);
     if (spawn_thread_safe(g_preprocess_thread, "preprocess", preprocess_loop)) {
@@ -301,17 +435,11 @@ void start_preprocess_worker() {
 }
 
 void stop_preprocess_worker() {
+    std::lock_guard lifecycle(g_preprocess_lifecycle_mtx);
     g_preprocess_running.store(false);
     g_preprocess_thread.request_stop();
     if (g_preprocess_thread.joinable()) {
-        int timeout_ms = 2500;
-        while (timeout_ms > 0 && !g_preprocess_finished.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            timeout_ms -= 10;
-        }
-        if (g_preprocess_thread.joinable()) {
-            g_preprocess_thread.join();
-            g_logger.info("Preprocess: Background preprocessing thread joined cleanly.");
-        }
+        g_preprocess_thread.join();
+        g_logger.info("Preprocess: Background preprocessing thread joined cleanly.");
     }
 }

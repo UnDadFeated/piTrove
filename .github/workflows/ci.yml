@@ -6,6 +6,8 @@ on:
   pull_request:
     branches: [ develop, main ]
 
+permissions: {}
+
 jobs:
   build:
     permissions:
@@ -53,8 +55,9 @@ jobs:
 
       - name: Validate deployment scripts
         run: |
-          bash -n install.sh
-          shellcheck --severity=error install.sh scripts/healthcheck.sh scripts/update.sh src/watchdog/pitrove-watchdog.sh
+          bash -n install.sh scripts/update.sh scripts/healthcheck.sh scripts/sbom.sh scripts/license_check.sh src/watchdog/pitrove-watchdog.sh chores-app/build.sh
+          shellcheck --severity=error install.sh scripts/healthcheck.sh scripts/update.sh scripts/sbom.sh scripts/license_check.sh src/watchdog/pitrove-watchdog.sh src/tests/watchdog.sh src/tests/deployment.sh
+          bash scripts/license_check.sh
           python3 src/tests/config_merge.py
 
       - name: Run Chromium controller tests

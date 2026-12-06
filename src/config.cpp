@@ -3,6 +3,7 @@
 #include "file_ops.h"
 #include "util.h"
 #include "auth.h"
+#include "stock_presets.h"
 
 Config::Config() {
     unsigned int cores = std::thread::hardware_concurrency();
@@ -26,11 +27,12 @@ bool Config::load(const std::string& path) {
     this->loaded_path = path;
     std::ifstream f(path);
     if (!f.is_open()) {
-        g_active_error_code.store(802); // E802: CONFIG_SECTION_MISSING
+        trigger_error(802); // E802: CONFIG_SECTION_MISSING
         return false;
     }
 
     bool credentials_in_config = false;
+    bool saw_stock_symbols = false;
     std::string section;
     std::string line;
     while (std::getline(f, line)) {
@@ -79,7 +81,7 @@ bool Config::load(const std::string& path) {
         else if (key == "timer_enabled")     this->timer_enabled = (val == "1" || val == "true");
         else if (key == "timer_x")           this->timer_x = safe_stof(val, this->timer_x);
         else if (key == "timer_y")           this->timer_y = safe_stof(val, this->timer_y);
-        else if (key == "timer_font_size")   this->timer_font_size = safe_stoi(val, this->timer_font_size);
+        else if (key == "timer_font_size")   this->timer_font_size = std::clamp(safe_stoi(val, this->timer_font_size), 6, 160);
         else if (key == "timer_color")        this->timer_color = val;
         else if (key == "filename_enabled")  this->filename_enabled = (val == "1" || val == "true");
         else if (key == "filename_x")        this->filename_x = safe_stof(val, this->filename_x);
@@ -137,14 +139,14 @@ bool Config::load(const std::string& path) {
         else if (key == "text" && section == "date_overlay")    this->date_text = val;
         else if (key == "x" && section == "date_overlay")       this->date_x = safe_stof(val, this->date_x);
         else if (key == "y" && section == "date_overlay")       this->date_y = safe_stof(val, this->date_y);
-        else if (key == "font_size" && section == "date_overlay") this->date_font_size = safe_stoi(val, this->date_font_size);
+        else if (key == "font_size" && section == "date_overlay") this->date_font_size = std::clamp(safe_stoi(val, this->date_font_size), 6, 160);
         else if (key == "color" && section == "date_overlay")   this->date_color = val;
         else if ((key == "enabled" && section == "geotag") || key == "geotag_enabled") this->geotag_enabled = (val == "1" || val == "true");
         else if ((key == "x" && section == "geotag") || key == "geotag_x")             this->geotag_x = safe_stof(val, this->geotag_x);
         else if ((key == "y" && section == "geotag") || key == "geotag_y")             this->geotag_y = safe_stof(val, this->geotag_y);
         else if ((key == "offset_x" && section == "geotag") || key == "geotag_offset_x") this->geotag_offset_x = safe_stoi(val, this->geotag_offset_x);
         else if ((key == "offset_y" && section == "geotag") || key == "geotag_offset_y") this->geotag_offset_y = safe_stoi(val, this->geotag_offset_y);
-        else if ((key == "font_size" && section == "geotag") || key == "geotag_font_size") this->geotag_font_size = safe_stoi(val, this->geotag_font_size);
+        else if ((key == "font_size" && section == "geotag") || key == "geotag_font_size") this->geotag_font_size = std::clamp(safe_stoi(val, this->geotag_font_size), 6, 160);
         else if ((key == "color" && section == "geotag") || key == "geotag_color")     this->geotag_color = val;
         else if (key == "enabled" && section == "touch")        this->touch_enabled = (val == "1" || val == "true");
         else if (key == "enabled" && section == "collage")      this->collage_enabled = (val == "1" || val == "true");
@@ -153,7 +155,7 @@ bool Config::load(const std::string& path) {
             double d = safe_stod(val, 1.5);
             this->transition_duration = std::clamp(d, 0.1, 10.0);
         }
-        else if (key == "slideshow_fps")     this->slideshow_fps = safe_stoi(val, this->slideshow_fps);
+        else if (key == "slideshow_fps")     this->slideshow_fps = std::clamp(safe_stoi(val, this->slideshow_fps), 1, 120);
         else if (key == "transition_effect") this->transition_effect = val;
         else if (key == "ken_burns_speed")   this->ken_burns_speed = std::clamp(safe_stod(val, this->ken_burns_speed), 0.001, 5.0);
         else if (key == "ken_burns")         this->ken_burns = (val == "1" || val == "true");
@@ -210,11 +212,11 @@ bool Config::load(const std::string& path) {
         else if (key == "clock_enabled")     this->clock_enabled = (val == "1" || val == "true");
         else if (key == "clock_x")           this->clock_x = safe_stof(val, this->clock_x);
         else if (key == "clock_y")           this->clock_y = safe_stof(val, this->clock_y);
-        else if (key == "clock_font_size")   this->clock_font_size = safe_stoi(val, this->clock_font_size);
+        else if (key == "clock_font_size")   this->clock_font_size = std::clamp(safe_stoi(val, this->clock_font_size), 6, 160);
         else if (key == "clock_color")       this->clock_color = val;
         else if (key == "clock_24h")         this->clock_24h = (val == "1" || val == "true");
-        else if (key == "filename_font_size") this->filename_font_size = safe_stoi(val, this->filename_font_size);
-        else if (key == "count_font_size")    this->count_font_size = safe_stoi(val, this->count_font_size);
+        else if (key == "filename_font_size") this->filename_font_size = std::clamp(safe_stoi(val, this->filename_font_size), 6, 160);
+        else if (key == "count_font_size")    this->count_font_size = std::clamp(safe_stoi(val, this->count_font_size), 6, 160);
         else if (key == "recursive")         this->recursive = (val == "1" || val == "true");
         else if (key == "depth")             this->scan_depth = std::clamp(safe_stoi(val, this->scan_depth), 1, 100);
         else if (key == "max_concurrent")    this->max_concurrent = std::clamp(safe_stoi(val, this->max_concurrent), 1, 64);
@@ -244,14 +246,14 @@ bool Config::load(const std::string& path) {
         }
         else if (key == "enabled" && section == "mqtt")             this->mqtt_enabled = (val == "1" || val == "true");
         else if (key == "broker" && section == "mqtt")              this->mqtt_broker = val;
-        else if (key == "port" && section == "mqtt")                this->mqtt_port = safe_stoi(val, this->mqtt_port);
+        else if (key == "port" && section == "mqtt")                this->mqtt_port = std::clamp(safe_stoi(val, this->mqtt_port), 1, 65535);
         else if (key == "user" && section == "mqtt")                this->mqtt_user = val;
         else if (key == "pass" && section == "mqtt")                this->mqtt_pass = val;
         else if (key == "tls" && section == "mqtt")                 this->mqtt_tls_enabled = (val == "1" || val == "true");
         else if (key == "ca_cert" && section == "mqtt")             this->mqtt_ca_cert = val;
         else if (key == "topic_prefix" && section == "mqtt")        this->mqtt_topic_prefix = val;
         else if (key == "motionsensor_topic" && section == "mqtt")  this->mqtt_motionsensor_topic = val;
-        else if (key == "motionsensor_cooldown" && section == "mqtt") this->mqtt_motionsensor_cooldown = safe_stoi(val, this->mqtt_motionsensor_cooldown);
+        else if (key == "motionsensor_cooldown" && section == "mqtt") this->mqtt_motionsensor_cooldown = std::clamp(safe_stoi(val, this->mqtt_motionsensor_cooldown), 0, 86400);
         else if (key == "timezone")                                           this->timezone = val;
         else if (key == "enabled" && section == "infopanels")                 this->infopanels_enabled = (val == "1" || val == "true");
         else if (key == "left_panel_enabled" && section == "infopanels") this->left_panel_enabled = (val == "1" || val == "true");
@@ -265,15 +267,19 @@ bool Config::load(const std::string& path) {
             if (auto parsed = config_text::array(val)) this->news_blacklist = std::move(*parsed);
             else trigger_error(801);
         }
-        else if (key == "refresh_minutes" && section == "news")               this->news_refresh_minutes = safe_stoi(val, this->news_refresh_minutes);
-        else if (key == "scroll_speed" && section == "news")                  this->news_scroll_speed = safe_stoi(val, this->news_scroll_speed);
-        else if (key == "font_size" && section == "news")                     this->news_font_size = safe_stoi(val, this->news_font_size);
+        else if (key == "refresh_minutes" && section == "news")               this->news_refresh_minutes = std::clamp(safe_stoi(val, this->news_refresh_minutes), 5, 120);
+        else if (key == "scroll_speed" && section == "news")                  this->news_scroll_speed = std::clamp(safe_stoi(val, this->news_scroll_speed), 10, 150);
+        else if (key == "font_size" && section == "news")                     this->news_font_size = std::clamp(safe_stoi(val, this->news_font_size), 9, 16);
         else if (key == "enabled" && section == "stockstreamer")              this->stockstreamer_enabled = (val == "1" || val == "true");
         else if (key == "preset" && section == "stockstreamer")               this->stockstreamer_preset = val;
-        else if (key == "refresh_seconds" && section == "stockstreamer")      this->stockstreamer_refresh_seconds = safe_stoi(val, this->stockstreamer_refresh_seconds);
+        else if (key == "refresh_seconds" && section == "stockstreamer")      this->stockstreamer_refresh_seconds = std::clamp(safe_stoi(val, this->stockstreamer_refresh_seconds), 5, 86400);
         else if (key == "symbols" && section == "stockstreamer") {
-            if (auto parsed = config_text::array(val)) this->stockstreamer_symbols = std::move(*parsed);
-            else trigger_error(801);
+            if (auto parsed = config_text::array(val)) {
+                this->stockstreamer_symbols = std::move(*parsed);
+                saw_stock_symbols = true;
+            } else {
+                trigger_error(801);
+            }
         }
         else if (key == "crypto" && section == "stockstreamer")               this->stockstreamer_crypto = val;
         else if (key == "tls_verify" && section == "stockstreamer")           this->stockstreamer_tls_verify = !(val == "0" || val == "false");
@@ -282,8 +288,8 @@ bool Config::load(const std::string& path) {
         else if (key == "ical_url" && section == "gcalendar")                 this->gcalendar_ical_url = val;
         else if (key == "calendar_name" && section == "gcalendar")            this->gcalendar_name = val;
         else if (key == "api_key" && section == "gcalendar")                 this->gcalendar_api_key = val;
-        else if (key == "refresh_minutes" && section == "gcalendar")          this->gcalendar_refresh_minutes = safe_stoi(val, this->gcalendar_refresh_minutes);
-        else if (key == "max_events" && section == "gcalendar")              this->gcalendar_max_events = safe_stoi(val, this->gcalendar_max_events);
+        else if (key == "refresh_minutes" && section == "gcalendar")          this->gcalendar_refresh_minutes = std::clamp(safe_stoi(val, this->gcalendar_refresh_minutes), 5, 120);
+        else if (key == "max_events" && section == "gcalendar")              this->gcalendar_max_events = std::clamp(safe_stoi(val, this->gcalendar_max_events), 1, 16);
         else if (key == "enabled" && section == "google_photos")             this->google_photos_enabled = (val == "1" || val == "true");
         else if (key == "client_id" && section == "google_photos")            this->google_photos_client_id = val;
         else if (key == "client_secret" && section == "google_photos")        this->google_photos_client_secret = val;
@@ -294,7 +300,7 @@ bool Config::load(const std::string& path) {
         else if (key == "auto_update" && section == "updates")                this->auto_update = (val == "1" || val == "true");
         else if (key == "auto_update_branch" && section == "updates")         this->auto_update_branch = val;
         else if (key == "enabled" && section == "keepalive")                  this->keepalive_enabled = (val == "1" || val == "true");
-        else if (key == "interval_secs" && section == "keepalive")            this->keepalive_interval = safe_stoi(val, this->keepalive_interval);
+        else if (key == "interval_secs" && section == "keepalive")            this->keepalive_interval = std::clamp(safe_stoi(val, this->keepalive_interval), 5, 86400);
         else if (key == "gateway_ip" && section == "keepalive")               this->keepalive_gateway = val;
         else if (key == "wifi_interface" && section == "keepalive")           this->keepalive_interface = val;
         else if (key == "resolution") {
@@ -352,6 +358,10 @@ bool Config::load(const std::string& path) {
             }
             g_logger.info("Loaded secrets from secrets.toml");
         }
+    }
+
+    if (!saw_stock_symbols && this->stockstreamer_preset != "custom") {
+        this->stockstreamer_symbols = get_stock_preset_symbols(this->stockstreamer_preset);
     }
 
     if (!this->pin_hash.empty()) this->dashboard_pin.clear();

@@ -148,7 +148,7 @@ private:
  size_t m_audio_prebuffer_samples = 0;
  int64_t m_audio_frames_submitted = 0;
  void submit_ready_audio_locked(bool syncing);
- void queue_audio_locked(std::span<const int16_t> samples, double pts, bool syncing);
+ bool queue_audio_locked(std::span<const int16_t> samples, double pts, bool syncing);
 
  void init_audio();
  void shutdown_audio();

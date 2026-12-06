@@ -28,4 +28,31 @@ with tempfile.TemporaryDirectory(prefix="pitrove-config-merge-") as temporary:
     subprocess.run(command, check=True)
     assert source.read_text(encoding="utf-8") == result
     assert list(Path(temporary).iterdir()) == [source]
-print("config merge preserved private settings and unknown sections")
+# Multiline arrays, repeated sections, and [news] local_query preservation.
+with tempfile.TemporaryDirectory(prefix="pitrove-config-merge-ml-") as temporary:
+    source = Path(temporary) / "config.toml"
+    source.write_text(
+        '[news]\nlocal_query = "95624"\nblacklist = [\n  "a.com",\n  "b.com"\n]\n'
+        '[news]\nscroll_speed = 42\n',
+        encoding="utf-8",
+    )
+    sys.path.insert(0, "scripts")
+    from merge_config import merge_configs
+    assert merge_configs("src/config.toml", source, source, {"news": {"blacklist": '["c.com"]'}})
+    merged = source.read_text(encoding="utf-8")
+    assert 'local_query = "95624"' in merged
+    assert 'scroll_speed = 42' in merged
+    assert 'blacklist = ["c.com"]' in merged
+    assert '"a.com"' not in merged and '"b.com"' not in merged
+    assert merged.count("[news]") == 1
+
+# Compile every embedded Python block inside install.sh and scripts/update.sh.
+import re
+for script_path in ("install.sh", "scripts/update.sh"):
+    text = Path(script_path).read_text(encoding="utf-8")
+    for m in re.finditer(r"python3[^\n]*<<'([A-Z_]+)'\n(.*?)\n\1\b", text, re.S):
+        compile(m.group(2), f"{script_path}:{m.group(1)}", "exec")
+    for m in re.finditer(r"python3\s+-c\s+'([^']+)'", text, re.S):
+        compile(m.group(1), f"{script_path}:inline", "exec")
+
+print("config merge preserved private settings, multiline arrays, unknown sections, and embedded installer python")

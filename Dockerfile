@@ -136,28 +136,32 @@ RUN --mount=type=bind,from=libxml2-backport,source=/out/libxml2.deb,target=/tmp/
     tzdata \
     libgl1 \
     libgl1-mesa-dri \
-    && if [ "$(dpkg-query -W -f='${Version}' libxml2)" != "$LIBXML2_DEBIAN_VERSION" ]; then \
-        printf '%s\n' 'Review the libxml2 backport for the current Debian package version.' >&2; \
+    && installed_libxml2="$(dpkg-query -W -f='${Version}' libxml2)" \
+    && if [ "$installed_libxml2" = "$LIBXML2_DEBIAN_VERSION" ]; then \
+        dpkg -i /tmp/libxml2.deb; \
+    elif dpkg --compare-versions "$installed_libxml2" gt "$LIBXML2_DEBIAN_VERSION"; then \
+        printf 'Debian libxml2 %s is newer than backport target %s; keeping distro package.\n' "$installed_libxml2" "$LIBXML2_DEBIAN_VERSION"; \
+    else \
+        printf '%s\n' "Review the libxml2 backport for Debian package version $installed_libxml2." >&2; \
         exit 1; \
     fi \
-    && dpkg -i /tmp/libxml2.deb \
     && groupadd --gid 1000 --non-unique pitrove \
     && useradd --uid 1000 --gid 1000 --home-dir /app --no-create-home --shell /usr/sbin/nologin --non-unique pitrove \
     && rm -rf /var/lib/apt/lists/*
 
 # Establish runtime directory tree
 WORKDIR /app
-RUN mkdir -p /app/cache /app/config /app/logs /app/subtitles /app/screenshots /app/media
+RUN mkdir -p /app/cache /app/config /app/logs /app/subtitles /app/screenshots /app/media /app/scripts /app/src/config && chown -R pitrove:pitrove /app
 
 # Deploy compiled binary
-COPY --from=builder /build-src/src/piTrove /app/piTrove
+COPY --from=builder --chown=pitrove:pitrove /build-src/src/piTrove /app/piTrove
 
-# Deploy static default fonts, assets, and configs
-COPY src/fonts/ /app/src/fonts/
-COPY src/splash.png /app/src/splash.png
-COPY src/config.toml /app/src/config/config.toml
-COPY scripts/ /app/scripts/
-RUN chmod +x /app/scripts/*.sh 2>/dev/null || true && chown -R pitrove:pitrove /app
+# Deploy static default fonts, assets, config template, and runtime healthcheck only
+COPY --chown=pitrove:pitrove src/fonts/ /app/src/fonts/
+COPY --chown=pitrove:pitrove src/splash.png /app/src/splash.png
+COPY --chown=pitrove:pitrove src/config.toml /app/src/config/config.toml
+COPY --chown=pitrove:pitrove scripts/healthcheck.sh /app/scripts/healthcheck.sh
+RUN chmod +x /app/scripts/healthcheck.sh
 
 # Drop privileges by default in the runtime image
 USER pitrove

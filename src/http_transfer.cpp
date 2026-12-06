@@ -83,24 +83,27 @@ static bool successful(CURL* curl, CURLcode result) {
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     return result == CURLE_OK && status >= 200 && status < 300;
 }
-bool get(const std::string& url, std::string& response, const std::string& bearer, size_t limit) {
+static bool valid_bearer(const std::string& bearer) {
+    return bearer.find_first_of("\r\n\0", 0, 3) == std::string::npos;
+}
+bool get(const std::string& url, std::string& response, const std::string& bearer, size_t limit, const std::atomic<bool>* running) {
     response.clear();
+    if ((running && !running->load()) || (!bearer.empty() && !valid_bearer(bearer))) return false;
     CURL* curl = curl_easy_init();
     if (!curl) return false;
     options(curl, url);
+    set_cancel_flag(curl, running);
     TextBuffer buffer{&response, limit};
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_UNRESTRICTED_AUTH, 0L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_text);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
-    curl_slist* headers = nullptr;
     if (!bearer.empty()) {
-        headers = curl_slist_append(nullptr, ("Authorization: Bearer " + bearer).c_str());
-        if (!headers) { curl_easy_cleanup(curl); return false; }
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_BEARER);
+        curl_easy_setopt(curl, CURLOPT_XOAUTH2_BEARER, bearer.c_str());
     }
     CURLcode result = curl_easy_perform(curl);
     bool ok = successful(curl, result);
-    curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
     if (result != CURLE_OK) response.clear();
     return ok;
@@ -147,7 +150,7 @@ static size_t write_file(void* data, size_t size, size_t count, void* opaque) no
     return written;
 }
 bool download(const std::string& url, const std::string& path, size_t limit, const std::atomic<bool>* running, const std::string& bearer) {
-    if (running && !running->load()) return false;
+    if ((running && !running->load()) || (!bearer.empty() && !valid_bearer(bearer))) return false;
     std::string pattern = path + ".part.XXXXXX";
     std::vector<char> name(pattern.begin(), pattern.end()); name.push_back('\0');
     int fd = mkstemp(name.data());
@@ -161,7 +164,8 @@ bool download(const std::string& url, const std::string& path, size_t limit, con
     if (curl) {
         options(curl, url);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 300L);
-        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, bearer.empty() ? 1L : 0L);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_UNRESTRICTED_AUTH, 0L);
         if (!bearer.empty()) {
             curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_BEARER);
             curl_easy_setopt(curl, CURLOPT_XOAUTH2_BEARER, bearer.c_str());

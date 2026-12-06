@@ -62,7 +62,8 @@ void PreloadQueue::enqueue(const std::string& path) {
     if (path.empty()) return;
     {
         std::lock_guard<std::mutex> lock(state->work_mutex);
-        if (!state->running.load() || state->active_preloads.count(path)) return;
+        const size_t queue_cap = static_cast<size_t>(std::max(16, state->max_size * 4));
+        if (!state->running.load() || state->active_preloads.count(path) || state->work_queue.size() >= queue_cap) return;
         auto it = state->stat_failed_ts.find(path);
         if (it != state->stat_failed_ts.end()) {
             if (now_steady_ms() - it->second < STAT_FAIL_COOLDOWN_MS) return;
@@ -143,14 +144,6 @@ void PreloadQueue::worker_thread(std::stop_token stop, std::shared_ptr<PreloadSt
                 state->stat_failed_ts[path] = now_steady_ms();
             }
         };
-
-        struct stat st;
-        if (!stat_timeout(path, st, 5000, stop)) {
-            if (stop.stop_requested()) break;
-            g_logger.warn("[Worker {}] stat_timeout: '{}' inaccessible, skipping.", thread_id, path.c_str());
-            note_failure();
-            continue;
-        }
 
         std::vector<uint8_t> buffer = ImageLoader::read_file_to_buffer(path, stop);
         if (stop.stop_requested()) break;

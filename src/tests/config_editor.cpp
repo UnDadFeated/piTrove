@@ -78,5 +78,23 @@ int main(){const auto dir=std::filesystem::temp_directory_path()/ ("pitrove-conf
  require(config_editor::apply(c,{{"revision",config_editor::revision(c)},{"keepalive.gateway_ip","192.168.4.1;id"}},path).status==400,"Shell-injection keepalive gateway accepted");
  require(config_editor::apply(c,{{"revision",config_editor::revision(c)},{"keepalive.gateway_ip","192.168.4.1"}},path).status==200,"Valid IPv4 keepalive gateway rejected");
  require(config_editor::apply(c,{{"revision",config_editor::revision(c)},{"keepalive.gateway_ip","router.local"}},path).status==200,"Valid hostname keepalive gateway rejected");
+ // Timezone NUL-truncation bypass and invalid character rejection.
+ require(!config_editor::is_valid_timezone(std::string("UTC\0../../etc/passwd", 18)), "NUL-truncated timezone accepted");
+ require(!config_editor::is_valid_timezone("UTC/"), "Trailing slash timezone accepted");
+ require(!config_editor::is_valid_timezone("America//Los_Angeles"), "Double-slash timezone accepted");
+ require(config_editor::is_valid_timezone("America/Los_Angeles"), "Valid timezone rejected");
+ // MQTT topic prefix wildcard rejection & stock symbol count cap.
+ require(config_editor::apply(c,{{"revision",config_editor::revision(c)},{"mqtt.topic_prefix","piTrove/#"}},path).status==400,"MQTT wildcard # accepted");
+ require(config_editor::apply(c,{{"revision",config_editor::revision(c)},{"mqtt.topic_prefix","piTrove/+"}},path).status==400,"MQTT wildcard + accepted");
+ {
+     std::string many="[";for(int i=0;i<25;++i){if(i)many+=',';many+="\"SYM"+std::to_string(i)+"\"";}many+="]";
+     require(config_editor::apply(c,{{"revision",config_editor::revision(c)},{"stockstreamer.symbols",many}},path).status==400,"Over-limit stock symbol list accepted");
+ }
+ // Config::load() preset expansion when stockstreamer.symbols is omitted.
+ {
+     const auto preset_path=(dir/"preset.toml").string();
+     {std::ofstream pf(preset_path);pf<<"[stockstreamer]\npreset = \"big_tech\"\n";}
+     Config pcfg;require(pcfg.load(preset_path)&&!pcfg.stockstreamer_symbols.empty()&&pcfg.stockstreamer_symbols.front()=="AAPL","Config::load did not expand stockstreamer.preset");
+ }
  std::filesystem::remove_all(dir);std::cout<<"Complete configuration: validation, atomic save, revision conflicts, secret/PIN preservation, presets and request protections passed\n";return 0;
  }catch(const std::exception& e){std::filesystem::remove_all(dir);std::cerr<<e.what()<<'\n';return 1;}}

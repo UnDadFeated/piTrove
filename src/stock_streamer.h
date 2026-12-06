@@ -44,7 +44,7 @@ public:
     StockQuote get_crypto() const;
     std::string get_status_json() const;
 
-    void render(SDL_Renderer* renderer, FontRenderer* font_renderer, const std::string& font_path, const SDL_Rect& bounds, int screen_w);
+    void render(SDL_Renderer* renderer, FontRenderer* font_renderer, const std::string& font_path, const SDL_Rect& bounds, int screen_w, int content_top = 0);
 
 private:
     std::mutex m_lifecycle_mtx;

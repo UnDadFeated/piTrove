@@ -236,8 +236,10 @@ ScanResult MediaScanner::scan(const std::string& directory, const std::vector<st
         bool cancelled = false;
         bool complete = true;
     };
+    std::string root_dir = directory;
+    while (root_dir.size() > 1 && root_dir.back() == '/') root_dir.pop_back();
     auto state = std::make_shared<Work>();
-    state->dirs.emplace_back(directory, 0);
+    state->dirs.emplace_back(std::move(root_dir), 0);
 
     // Copy all inputs into the worker so a stuck filesystem call can unwind
     // after its coordinator returns the partial results.
@@ -263,7 +265,17 @@ ScanResult MediaScanner::scan(const std::string& directory, const std::vector<st
                 // glibc readdir buffers getdents64 results. Only possible media,
                 // directories, symlinks, and unknown types need a metadata lookup.
                 const auto close_dir = [](DIR* handle) { closedir(handle); };
-                std::unique_ptr<DIR, decltype(close_dir)> dir(opendir(job.first.c_str()), close_dir);
+                DIR* raw_dir = nullptr;
+                if (job.second > 0) {
+                    const int dfd = open(job.first.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                    if (dfd >= 0) {
+                        raw_dir = fdopendir(dfd);
+                        if (!raw_dir) close(dfd);
+                    }
+                } else {
+                    raw_dir = opendir(job.first.c_str());
+                }
+                std::unique_ptr<DIR, decltype(close_dir)> dir(raw_dir, close_dir);
                 struct stat root{};
                 ok = dir && fstat(dirfd(dir.get()), &root) == 0;
                 bool first = false;
@@ -271,10 +283,22 @@ ScanResult MediaScanner::scan(const std::string& directory, const std::vector<st
                     std::lock_guard lock(work.mutex);
                     first = work.visited.emplace(root.st_dev, root.st_ino).second;
                 }
+                size_t scanned_entries = 0;
                 while (first) {
                     errno = 0;
                     const auto* entry = readdir(dir.get());
                     if (!entry) { ok &= errno == 0; break; }
+                    if (++scanned_entries >= 1024) {
+                        scanned_entries = 0;
+                        bool cancelled = false;
+                        {
+                            std::lock_guard lock(work.mutex);
+                            cancelled = work.cancelled;
+                            if (!cancelled) work.steps += 1;
+                        }
+                        work.cv.notify_all();
+                        if (cancelled) break;
+                    }
                     std::string_view name(entry->d_name);
                     if (name.starts_with('.') || std::ranges::find(ignore_folders, name) != ignore_folders.end()) continue;
                     const auto dot = name.find_last_of('.');

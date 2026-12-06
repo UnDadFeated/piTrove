@@ -4,6 +4,7 @@
 #include "util.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -44,27 +45,50 @@ private:
 
 enum Key { Up = 256, Down, Left, Right, PageUp, PageDown };
 
-int read_key() {
-    unsigned char ch;
-    if (read(STDIN_FILENO, &ch, 1) != 1) return -1;
-    if (ch != 27) return ch;
-    pollfd fd{STDIN_FILENO, POLLIN, 0};
-    if (poll(&fd, 1, 35) < 1 || read(STDIN_FILENO, &ch, 1) != 1 || (ch != '[' && ch != 'O')) return 27;
-    if (poll(&fd, 1, 35) < 1 || read(STDIN_FILENO, &ch, 1) != 1) return 27;
-    switch (ch) {
-        case 'A': return Up;
-        case 'B': return Down;
-        case 'C': return Right;
-        case 'D': return Left;
-        case '5':
-        case '6':
-            if (poll(&fd, 1, 35) > 0) {
-                unsigned char suffix;
-                if (read(STDIN_FILENO, &suffix, 1) == 1 && suffix == '~') return ch == '5' ? PageUp : PageDown;
-            }
-            break;
+int read_byte(unsigned char& out, int timeout_ms) {
+    if (timeout_ms >= 0) {
+        pollfd fd{STDIN_FILENO, POLLIN, 0};
+        int rc;
+        do { rc = poll(&fd, 1, timeout_ms); } while (rc < 0 && errno == EINTR);
+        if (rc < 1) return 0;
     }
-    return 27;
+    ssize_t n;
+    do { n = read(STDIN_FILENO, &out, 1); } while (n < 0 && errno == EINTR);
+    return n == 1 ? 1 : -1;
+}
+
+int read_key() {
+    unsigned char ch = 0;
+    if (read_byte(ch, -1) != 1) return -1;
+    if (ch != 27) return ch;
+    unsigned char next = 0;
+    if (read_byte(next, 35) != 1) return 27;
+    if (next == 'O') {
+        unsigned char code = 0;
+        if (read_byte(code, 35) != 1) return 27;
+        switch (code) {
+            case 'A': return Up;
+            case 'B': return Down;
+            case 'C': return Right;
+            case 'D': return Left;
+        }
+        return 0;
+    }
+    if (next != '[') return 0;
+    std::string seq;
+    for (int i = 0; i < 32; ++i) {
+        unsigned char b = 0;
+        if (read_byte(b, 35) != 1) break;
+        seq.push_back(static_cast<char>(b));
+        if (b >= 0x40 && b <= 0x7e) break;
+    }
+    if (seq == "A") return Up;
+    if (seq == "B") return Down;
+    if (seq == "C") return Right;
+    if (seq == "D") return Left;
+    if (seq == "5~") return PageUp;
+    if (seq == "6~") return PageDown;
+    return 0;
 }
 
 void row(std::string_view text, size_t width, const char* style = "") {
@@ -173,8 +197,15 @@ void config_wizard(const std::string& path) {
         row("", width);
         row(chosen.help, width);
         if (input) {
-            row("Value: " + (chosen.secret ? std::string(std::min(input->size(), width), '*') : *input), width);
-            row("Enter sets value   Esc cancels", width);
+            std::string shown = chosen.secret ? std::string(std::min(input->size(), width), '*') : *input;
+            const size_t avail = width > 7 ? width - 7 : 0;
+            if (!chosen.secret && avail > 0 && shown.size() > avail) {
+                size_t start = shown.size() - avail;
+                while (start < shown.size() && (static_cast<unsigned char>(shown[start]) & 0xc0) == 0x80) ++start;
+                shown = shown.substr(start);
+            }
+            row("Value: " + shown, width);
+            row(chosen.type == "list" ? R"(Enter sets JSON list (e.g. ["a","b"])   Esc cancels)" : "Enter sets value   Esc cancels", width);
         } else {
             row("Up/Down   PgUp/PgDn   Left/Right section   Enter edit   Space next value", width);
             row("S save (run 'pitrove restart' to apply)   Q quit   R reset section   X clear secret", width);
@@ -190,13 +221,15 @@ void config_wizard(const std::string& path) {
             else if (key == '\r' || key == '\n') {
                 change(chosen, *input);
                 input.reset();
-            } else if ((key == 8 || key == 127) && !input->empty()) {
-                do {
-                    const auto last = static_cast<unsigned char>(input->back());
-                    input->pop_back();
-                    if ((last & 0xc0) != 0x80) break;
-                } while (!input->empty());
-            } else if (key >= 32 && key < 256 && input->size() < 32768) {
+            } else if (key == 8 || key == 127) {
+                if (!input->empty()) {
+                    do {
+                        const auto last = static_cast<unsigned char>(input->back());
+                        input->pop_back();
+                        if ((last & 0xc0) != 0x80) break;
+                    } while (!input->empty());
+                }
+            } else if (key >= 32 && key < 256 && key != 127 && input->size() < 32768) {
                 input->push_back(static_cast<char>(key));
             }
             continue;
@@ -240,6 +273,11 @@ void config_wizard(const std::string& path) {
         if (key == 's' || key == 'S') {
             if (edits.empty()) return;
             std::lock_guard lock(g_config_mtx);
+            Config disk_cfg;
+            if (file_exists(path) && disk_cfg.load(path) && config_editor::revision(disk_cfg) != original_revision) {
+                message = "Configuration changed on disk while editing. Quit and reopen to avoid overwriting changes.";
+                continue;
+            }
             edits["revision"] = original_revision;
             const auto result = config_editor::apply(g_cfg, edits, path);
             edits.erase("revision");

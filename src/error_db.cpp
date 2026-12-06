@@ -109,7 +109,7 @@ std::vector<ErrorSeed> get_all_error_seeds() {
             "E118",
             "SST_TUNNEL_DISCONNECTED",
             "The secure SSH remote management tunnel has disconnected.",
-            "Verify sshpass options, check remote host sshd configurations, and ensure network path is stable."
+            "Verify your SSH key configuration, check remote host sshd settings, and ensure the network path is stable."
         },
         {
             "E119",
@@ -335,7 +335,7 @@ std::vector<ErrorSeed> get_all_error_seeds() {
             "E303", 
             "GOOGLE_PHOTOS_CLIENT_INVALID", 
             "Google Photos Client ID or Client Secret has been rejected by Google OAuth server.", 
-            "Reconfigure credentials at /google_photos_setup, ensuring the keys matched your GCP OAuth desktop client configuration."
+            "Reconfigure credentials at /google_photos_setup through a localhost tunnel, ensuring your Google Cloud OAuth Web Application credentials match."
         },
         {
             "E304",
@@ -400,8 +400,8 @@ std::vector<ErrorSeed> get_all_error_seeds() {
         {
             "E314",
             "GOOGLE_PHOTOS_API_DISABLED",
-            "Google Photos Library API is not enabled in your GCP project.",
-            "Go to Google Cloud Console, select your project, and enable 'Photos Library API'."
+            "Google Photos Picker API is not enabled in your GCP project.",
+            "Go to Google Cloud Console, select your project, and enable 'Google Photos Picker API'."
         },
         {
             "E315",
@@ -650,7 +650,7 @@ std::vector<ErrorSeed> get_all_error_seeds() {
         {
             "E519",
             "NETWORK_RECOVERY_REBOOT",
-            "The system has been disconnected from the network for over 3 minutes and is initiating an automatic recovery reboot.",
+            "The system has been disconnected from the network for over 3 minutes and is initiating soft network recovery.",
             "Check your router, Wi-Fi adapter, and network cables. Ensure the device is within range of the access point."
         },
         {
@@ -1068,7 +1068,7 @@ std::vector<ErrorSeed> get_all_error_seeds() {
             "E904",
             "DASHBOARD_PIN_INVALID",
             "The entered 4-digit PIN does not match the stored dashboard PIN.",
-            "Enter the correct dashboard PIN. Default is 0000 if no custom PIN has been set."
+            "Enter the correct dashboard PIN configured in Settings or via pitrove config."
         },
         {
             "E905",
@@ -1080,7 +1080,7 @@ std::vector<ErrorSeed> get_all_error_seeds() {
             "E906",
             "DASHBOARD_PIN_STORAGE_MISSING",
             "No dashboard PIN is configured in local storage.",
-            "Use the default PIN (0000) or change it via the pitrove config command."
+            "Set a custom 4-digit touch dashboard PIN in Settings or via the pitrove config command."
         },
         {
             "E907",

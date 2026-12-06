@@ -81,7 +81,7 @@ static void separable_box_blur(std::span<uint8_t> pixels, int width, int height,
     box_blur_h(pixels.data(), tmp, width, height, radius);
     box_blur_v(tmp, pixels.data(), width, height, radius);
     box_blur_h(pixels.data(), tmp, width, height, radius);
-    memcpy(pixels.data(), tmp, buf_size);
+    box_blur_v(tmp, pixels.data(), width, height, radius);
 
     free(tmp);
 }
@@ -111,8 +111,8 @@ static uint8_t* downsample_image(std::span<const uint8_t> src_pixels, int src_w,
             if (sx >= src_w) sx = src_w - 1;
             if (sy < 0) sy = 0;
             if (sy >= src_h) sy = src_h - 1;
-            const uint8_t* src_px = src_pixels.data() + sy * src_w * 4 + sx * 4;
-            uint8_t* dst_px = dst + y * dst_w * 4 + x * 4;
+            const uint8_t* src_px = src_pixels.data() + (static_cast<size_t>(sy) * src_w + sx) * 4;
+            uint8_t* dst_px = dst + (static_cast<size_t>(y) * dst_w + x) * 4;
             for (int c = 0; c < 4; c++) dst_px[c] = src_px[c];
         }
     }
@@ -123,7 +123,7 @@ RawImage box_blur(const RawImage& src, int radius) {
     RawImage out;
     out.valid = false;
 
-    if (!src.valid || src.width <= 0 || src.height <= 0) return out;
+    if (!src.valid || !src.pixels || src.channels != 4 || src.width <= 0 || src.height <= 0) return out;
     // Dynamically scale downsample dimension with source image resolution (360px - 960px)
     int max_dim = std::clamp(std::max(src.width, src.height) / 4, 360, 960);
     // Scale radius down proportionally to match downsampled resolution
@@ -159,19 +159,20 @@ RawImage box_blur(const RawImage& src, int radius) {
 }
 
 void compute_matte_color(const RawImage& src, uint8_t& r, uint8_t& g, uint8_t& b) {
-    if (!src.valid || src.width <= 0 || src.height <= 0) {
+    if (!src.valid || !src.pixels || src.channels != 4 || src.width <= 0 || src.height <= 0) {
         r = 0; g = 0; b = 0;
         return;
     }
 
     int x0 = src.width / 4, y0 = src.height / 4;
-    int x1 = src.width * 3 / 4, y1 = src.height * 3 / 4;
+    int x1 = std::max(x0 + 1, src.width * 3 / 4);
+    int y1 = std::max(y0 + 1, src.height * 3 / 4);
 
     long sum_r = 0, sum_g = 0, sum_b = 0, count = 0;
     int step = 16;
     for (int y = y0; y < y1; y += step) {
         for (int x = x0; x < x1; x += step) {
-            const uint8_t* px = src.pixels + y * 4 * src.width + x * 4;
+            const uint8_t* px = src.pixels + (static_cast<size_t>(y) * src.width + x) * 4;
             sum_r += px[0]; sum_g += px[1]; sum_b += px[2];
             count++;
         }

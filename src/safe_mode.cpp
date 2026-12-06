@@ -5,12 +5,14 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace pitrove::safe_mode {
 
 static volatile std::sig_atomic_t crash_fd = -1;
 
 void init() {
+    if (crash_fd >= 0) return;
     const int fd = open("/app/cache/crash-state", O_CREAT | O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     struct stat info{};
@@ -18,8 +20,20 @@ void init() {
         close(fd);
         return;
     }
-    if (info.st_size > 4096 || (info.st_size && time(nullptr) - info.st_mtime > 300))
-        (void)ftruncate(fd, 0);
+    const time_t now = time(nullptr);
+    if (info.st_size > 0 && (info.st_size > 2048 || now - info.st_mtime > 300)) {
+        std::vector<time_t> recent;
+        const off_t limit = std::min<off_t>(info.st_size, 65536);
+        time_t recorded = 0;
+        for (off_t off = 0; off + static_cast<off_t>(sizeof(recorded)) <= limit; off += sizeof(recorded)) {
+            if (pread(fd, &recorded, sizeof(recorded), off) != sizeof(recorded)) break;
+            if (recorded <= now && now - recorded <= 300) recent.push_back(recorded);
+        }
+        if (recent.size() > 16) recent.erase(recent.begin(), recent.end() - 16);
+        if (ftruncate(fd, 0) == 0 && !recent.empty()) {
+            (void)write(fd, recent.data(), recent.size() * sizeof(time_t));
+        }
+    }
     crash_fd = fd;
 }
 

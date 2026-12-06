@@ -52,9 +52,9 @@ uint64_t get_total_ram_bytes() {
         std::string line;
         while (std::getline(meminfo, line)) {
             if (line.rfind("MemTotal:", 0) == 0) {
-                uint64_t kb = 0;
-                if (std::sscanf(line.c_str(), "MemTotal: %lu kB", &kb) == 1) {
-                    return kb * 1024ULL;
+                unsigned long long kb = 0;
+                if (std::sscanf(line.c_str(), "MemTotal: %llu kB", &kb) == 1) {
+                    return static_cast<uint64_t>(kb) * 1024ULL;
                 }
             }
         }
@@ -81,6 +81,7 @@ uint64_t get_total_ram_bytes() {
 #include <sys/stat.h>
 #include <signal.h>
 #include <cctype>
+#include <cmath>
 #include <net/if.h>
 #include <mutex>
 #include <dlfcn.h>
@@ -89,12 +90,15 @@ uint64_t get_total_ram_bytes() {
 
 
 std::string redact_secrets(const std::string& message) {
-    static constexpr std::string_view keys[]{"bearer", "api_key", "password", "pass", "client_secret",
-                                             "refresh_token", "ical_url", "pin", "token"};
-    static constexpr std::string_view key_starts = "bBaApPcCrRiItT";
+    // Ordered longest-first so e.g. 'pin_hash' / 'password' / 'passwd' match before 'pin' / 'pass'.
+    static constexpr std::string_view keys[]{"client_secret", "refresh_token", "password", "pin_hash",
+                                             "ical_url", "api_key", "passwd", "apikey", "bearer",
+                                             "secret", "token", "pass", "pin"};
+    static constexpr std::string_view key_starts = "bBaApPcCrRiItTsS";
     static constexpr std::string_view spaces = " \t\r\n\v\f";
-    static constexpr std::string_view bearer_chars =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-";
+    const auto is_bearer_char = [](unsigned char c) {
+        return c >= 0x21 && c <= 0x7e && c != ',' && c != ';' && c != '"' && c != '\'';
+    };
     const std::string_view text(message);
     const auto matches = [](std::string_view value, std::string_view term) {
         if (value.size() < term.size()) return false;
@@ -125,7 +129,7 @@ std::string redact_secrets(const std::string& message) {
         size_t begin = text.find_first_not_of(spaces, after_key);
         if (begin == text.npos) break;
         if (bearer) {
-            if (begin == offset + key->size() || !bearer_chars.contains(text[begin])) {
+            if (begin == offset + key->size() || !is_bearer_char(static_cast<unsigned char>(text[begin]))) {
                 offset = text.find_first_of(key_starts, offset + 1);
                 continue;
             }
@@ -139,8 +143,8 @@ std::string redact_secrets(const std::string& message) {
         }
         size_t end = text.size();
         if (bearer) {
-            end = text.find_first_not_of(bearer_chars, begin);
-            if (end == text.npos) end = text.size();
+            end = begin;
+            while (end < text.size() && is_bearer_char(static_cast<unsigned char>(text[end]))) ++end;
         } else if (text[begin] == '"' || text[begin] == '\'') {
             const char quote = text[begin];
             size_t pos = begin + 1;
@@ -169,9 +173,27 @@ std::string redact_secrets(const std::string& message) {
         copied = end;
         offset = text.find_first_of(key_starts, end);
     }
-    if (copied == 0) return message;
-    redacted.append(text.substr(copied));
-    return redacted;
+    std::string out;
+    if (copied == 0) {
+        out = message;
+    } else {
+        redacted.append(text.substr(copied));
+        out = std::move(redacted);
+    }
+    // Redact private iCal token path segments: /private-<hex>/
+    size_t p = 0;
+    while ((p = out.find("/private-", p)) != std::string::npos) {
+        const size_t hex_start = p + 9;
+        size_t hex_end = hex_start;
+        while (hex_end < out.size() && std::isxdigit(static_cast<unsigned char>(out[hex_end]))) ++hex_end;
+        if (hex_end - hex_start >= 8 && (hex_end == out.size() || out[hex_end] == '/')) {
+            out.replace(hex_start, hex_end - hex_start, "[REDACTED]");
+            p = hex_start + 10;
+        } else {
+            p = hex_start;
+        }
+    }
+    return out;
 }
 
 void Logger::log_error_code(int code_num) {
@@ -273,22 +295,26 @@ void terminate_handler() {
 
 WifiStats read_wifi_stats(const std::string& iface) {
     WifiStats stats;
-    std::string path = "/proc/net/wireless";
-    FILE* fp = fopen(path.c_str(), "r");
+    if (iface.empty()) return stats;
+    FILE* fp = fopen("/proc/net/wireless", "re");
     if (!fp) return stats;
 
     char line[256];
     while (fgets(line, sizeof(line), fp)) {
-        if (std::strstr(line, iface.c_str())) {
-            // Format: <iface>: <status> <link> <level> <noise> ...
-            int link = -1, level = -129, noise = -129;
+        const char* p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (std::strncmp(p, iface.c_str(), iface.size()) == 0 && p[iface.size()] == ':') {
+            // Format: <iface>: <status> <link.> <level.> <noise.> <nwid> <crypt> <frag> <retry> <misc> <beacon>
+            float link = -1.0f, level = -129.0f, noise = -129.0f;
             unsigned long missed = 0;
-            if (sscanf(line, "%*s %*x %d %d %d %*u %*u %*u %*u %*u %*u %lu",
-                       &link, &level, &noise, &missed) >= 3) {
-                stats.quality = link;
-                stats.signal_dbm = level;
-                stats.noise_dbm = noise;
-                stats.missed_beacons = missed;
+            const int parsed = std::sscanf(p + iface.size() + 1,
+                " %*x %f %f %f %*u %*u %*u %*u %*u %lu",
+                &link, &level, &noise, &missed);
+            if (parsed >= 3) {
+                stats.quality = static_cast<int>(std::lround(link));
+                stats.signal_dbm = static_cast<int>(std::lround(level));
+                stats.noise_dbm = static_cast<int>(std::lround(noise));
+                stats.missed_beacons = parsed >= 4 ? missed : 0;
                 stats.has_data = true;
             }
             break;
@@ -353,6 +379,19 @@ void Logger::enqueue(LogMessage msg) {
     // A failed logger-thread spawn must neither lose all diagnostics nor leave
     // messages queued forever. This path also works during late shutdown.
     std::fprintf(stderr, "[LOGGER FALLBACK] %s\n", msg.body.c_str());
+}
+
+static void write_all_stdout(const char* data, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(STDOUT_FILENO, data, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        data += n;
+        len -= static_cast<size_t>(n);
+    }
 }
 
 // Logger Implementation
@@ -436,12 +475,12 @@ void Logger::flush_loop() {
                 static std::once_flag warn_once;
                 std::call_once(warn_once, []() {
                     const char* m = "[WARN] Cannot open log file, logging to stdout only.\n";
-                    (void)write(STDOUT_FILENO, m, strlen(m));
+                    write_all_stdout(m, strlen(m));
                 });
             }
             if (dropped) {
                 std::string warning = std::format("[WARN] Logger dropped {} messages while its queue was full.\n", dropped);
-                (void)write(STDOUT_FILENO, warning.data(), warning.size());
+                write_all_stdout(warning.data(), warning.size());
                 if (f && fputs(warning.c_str(), f) != EOF) current_file_bytes += warning.size();
             }
             for (const auto& msg : back_queue) {
@@ -462,7 +501,7 @@ void Logger::flush_loop() {
                 std::string line = std::format("v{} {}.{:03d} [{}] {}\n",
                     VERSION, header, (int)ms.count(), tag, msg.body);
                 if (!line.empty()) {
-                    (void)write(STDOUT_FILENO, line.c_str(), line.size());
+                    write_all_stdout(line.c_str(), line.size());
                     if (f) {
                         if (current_file_bytes + line.size() > MAX_LOG_FILE_BYTES && current_file_bytes > 0) {
                             rotate_active_file();
@@ -512,7 +551,7 @@ void Logger::init(const std::string& path, LogLevel lvl, int keep_count) {
 
     // Write version header to new log file
     {
-        FILE* f = fopen(new_log_path.c_str(), "w");
+        FILE* f = fopen(new_log_path.c_str(), "we");
         if (f) {
             char timebuf[64];
             struct tm tm_buf_htm;
@@ -535,27 +574,45 @@ void Logger::init(const std::string& path, LogLevel lvl, int keep_count) {
 }
 
 Logger::~Logger() {
+    std::vector<LogMessage> leftover;
     {
         std::lock_guard lock(queue_mtx);
         flush_running.store(false);
+        if (!flush_thread.joinable()) {
+            leftover = std::move(front_queue);
+            queued_bytes = 0;
+        }
     }
     cv.notify_one();
-    if (flush_thread.joinable()) flush_thread.join();
+    if (flush_thread.joinable()) {
+        flush_thread.join();
+    } else {
+        for (const auto& msg : leftover) {
+            std::fprintf(stderr, "[LOGGER FALLBACK] %s\n", msg.body.c_str());
+        }
+    }
 }
 
 void Logger::rotate_logs(const std::string& dir, int keep) {
-    std::vector<std::string> files;
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
     try {
-        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        std::error_code iter_ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, iter_ec)) {
             std::string fn = entry.path().filename().string();
-            if (fn.find("piTrove_") == 0 && fn.find(".log") != std::string::npos) {
-                files.push_back(entry.path().string());
+            if (fn.starts_with("piTrove_") && fn.ends_with(".log")) {
+                std::error_code t_ec;
+                auto mtime = entry.last_write_time(t_ec);
+                files.emplace_back(t_ec ? std::filesystem::file_time_type::min() : mtime, entry.path());
             }
         }
-        std::sort(files.begin(), files.end());
-        while (std::ssize(files) > keep) {
-            std::filesystem::remove(files.front());
-            files.erase(files.begin());
+        std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second.filename().string() < b.second.filename().string();
+        });
+        size_t remove_count = std::ssize(files) > keep ? static_cast<size_t>(std::ssize(files) - keep) : 0;
+        for (size_t i = 0; i < remove_count; ++i) {
+            std::error_code rm_ec;
+            std::filesystem::remove(files[i].second, rm_ec);
         }
     } catch (...) {}
 }
@@ -892,39 +949,35 @@ static bool perform_nas_online_check() {
     }
     AddrInfoGuard addr_guard{res};
 
-    int fd = socket(res->ai_family, res->ai_socktype | SOCK_CLOEXEC, res->ai_protocol);
-    [[unlikely]]
-    if (fd < 0) {
-        return false;
-    }
-    SocketGuard sock_guard{fd};
+    const auto overall_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+        int fd = socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, rp->ai_protocol);
+        if (fd < 0) continue;
+        SocketGuard sock_guard{fd};
 
-    // Set non-blocking
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-
-    int conn_rc = connect(fd, res->ai_addr, res->ai_addrlen);
-    bool online = false;
-
-    if (conn_rc == 0) {
-        online = true;
-    } else if (errno == EINPROGRESS) {
-        struct pollfd pfd{};
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        int poll_rc = poll(&pfd, 1, 1500); // 1.5 second timeout
-        if (poll_rc > 0) {
-            int valopt = 0;
-            socklen_t lon = sizeof(valopt);
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &valopt, &lon) == 0) {
-                if (valopt == 0) {
-                    online = true;
+        int conn_rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
+        if (conn_rc == 0) return true;
+        if (errno == EINPROGRESS) {
+            struct pollfd pfd{fd, POLLOUT, 0};
+            while (true) {
+                auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    overall_deadline - std::chrono::steady_clock::now()).count();
+                if (rem <= 0) break;
+                int poll_rc = poll(&pfd, 1, static_cast<int>(rem));
+                if (poll_rc < 0 && errno == EINTR) continue;
+                if (poll_rc > 0) {
+                    int valopt = 0;
+                    socklen_t lon = sizeof(valopt);
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &valopt, &lon) == 0 && valopt == 0) {
+                        return true;
+                    }
                 }
+                break;
             }
         }
+        if (std::chrono::steady_clock::now() >= overall_deadline) break;
     }
-
-    return online;
+    return false;
 }
 
 static std::jthread g_nas_check_thread;

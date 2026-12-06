@@ -1,5 +1,7 @@
 #include "chores_http.h"
 #include "http_protocol.h"
+#include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <sstream>
 namespace chores {
@@ -45,7 +47,14 @@ HttpResponse handle_http(Store& store,const std::string& method,const std::strin
     if (!http_protocol::controller_origin_allowed(parsed))
         return error(403, "Open chores from your piTrove controller to make changes");
     const auto type=parsed.headers.find("content-type");
-    if (type==parsed.headers.end() || type->second.substr(0,type->second.find(';'))!="application/x-www-form-urlencoded") return error(415,"Send form-encoded chore fields");
+    std::string media_type;
+    if (type!=parsed.headers.end()) {
+        media_type=type->second.substr(0,type->second.find(';'));
+        while (!media_type.empty() && std::isspace(static_cast<unsigned char>(media_type.front()))) media_type.erase(media_type.begin());
+        while (!media_type.empty() && std::isspace(static_cast<unsigned char>(media_type.back()))) media_type.pop_back();
+        std::transform(media_type.begin(),media_type.end(),media_type.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+    }
+    if (media_type!="application/x-www-form-urlencoded") return error(415,"Send form-encoded chore fields");
     // Mutations read form bodies only. Query strings cannot override a posted ID/assignee.
     const auto body_start=raw.find("\r\n\r\n")+4;
     const std::string body=raw.substr(body_start,parsed.content_length);

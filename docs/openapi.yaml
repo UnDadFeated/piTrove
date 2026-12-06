@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: piTrove Control API
-  version: 18.4.10
+  version: 18.4.13
   description: |
     HTTP control surface exposed by the piTrove slideshow process.
 
@@ -14,8 +14,9 @@ info:
     any network you do not fully control.
 
     The controller accepts LAN IPv4 addresses, localhost, and .local names.
-    Settings and chore edits use form-encoded POST requests. Legacy playback
-    controls still accept GET for existing controllers.
+    Settings, playback controls, and chore edits use POST requests (with GET
+    compatibility retained on legacy playback and `/api/settings/update` routes
+    for existing controllers and CLI scripts).
 
 servers:
   - url: http://localhost:9000
@@ -159,6 +160,7 @@ paths:
               required: [person_id, title, repeat, all_day]
               properties:
                 id: { type: string }
+                revision: { type: string, description: "Optional optimistic-concurrency revision from GET /api/chores (returns 409 on stale edit)" }
                 person_id: { type: string }
                 title: { type: string }
                 repeat: { type: string }
@@ -380,10 +382,12 @@ paths:
   /api/news:
     get:
       summary: News ticker status
+      description: Returns local_query, resolved local_location, local_count, global_count, last_sync, last_error, and active headline arrays.
       security:
         - bearerAuth: []
       responses:
         "200": { description: News JSON }
+        "401": { description: Unauthorized }
 
   /api/news/refresh:
     post: &newsRefresh

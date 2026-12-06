@@ -34,9 +34,11 @@ Quality get_quality() {
 void set_fan_speed_percent(int percent) {
     static std::mutex mutex;
     static bool unavailable = false;
+    static int last_applied_percent = -1;
     std::lock_guard lock(mutex);
     if (unavailable) return;
     percent = std::clamp(percent, 0, 100);
+    if (percent == last_applied_percent) return;
 
     // Locate hwmon device for pwm fan
     std::string pwm_path;
@@ -67,10 +69,14 @@ void set_fan_speed_percent(int percent) {
         return false;
     };
 
-    if (std::filesystem::exists(enable_path, path_error) && !write_pwm(enable_path, percent == 0 ? 2 : 1)) return;
+    const bool has_enable = std::filesystem::exists(enable_path, path_error);
+    if (has_enable && !write_pwm(enable_path, percent == 0 ? 2 : 1)) return;
     if (percent > 0) {
-        write_pwm(pwm_path, static_cast<int>(std::lround(percent * 255.0 / 100.0)));
+        if (!write_pwm(pwm_path, static_cast<int>(std::lround(percent * 255.0 / 100.0)))) return;
+    } else if (!has_enable) {
+        if (!write_pwm(pwm_path, 0)) return;
     }
+    last_applied_percent = percent;
 }
 
 void monitor_thread(std::stop_token stop) {

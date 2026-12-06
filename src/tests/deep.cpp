@@ -25,6 +25,7 @@
 #include <sqlite3.h>
 
 static std::atomic<bool> mock_network{false};
+static std::atomic<int> mock_news_port{0};
 extern "C" CURLMcode __real_curl_multi_perform(CURLM*, int*);
 extern "C" CURLMcode __wrap_curl_multi_perform(CURLM* multi, int* running) {
     if (mock_network) {
@@ -40,7 +41,22 @@ extern "C" CURLcode __wrap_curl_easy_perform(CURL* curl) {
     curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &url);
     // Exercise transfer failures using the fixture's cleartext loopback server.
     // Redirects still use the production HTTPS and redirect-limit settings.
-    if (url && std::string_view(url).starts_with("http://127.0.0.1:")) {
+    const int news_port = mock_news_port.load();
+    if (news_port > 0 && url) {
+        std::string_view sv(url);
+        std::string rewritten;
+        if (sv.starts_with("https://api.zippopotam.us/")) {
+            rewritten = "http://127.0.0.1:" + std::to_string(news_port) + "/zip/" + std::string(sv.substr(26));
+        } else if (sv.starts_with("https://news.google.com/")) {
+            rewritten = "http://127.0.0.1:" + std::to_string(news_port) + "/gnews/" + std::string(sv.substr(24));
+        }
+        if (!rewritten.empty()) {
+            curl_easy_setopt(curl, CURLOPT_URL, rewritten.c_str());
+            curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http");
+            curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http");
+            curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, nullptr);
+        }
+    } else if (url && std::string_view(url).starts_with("http://127.0.0.1:")) {
         curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http");
         curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, nullptr);
     }
@@ -360,12 +376,113 @@ static void test_lifecycles() {
     mock_network = false;
 }
 
+static void test_news_zip_and_geo() {
+    int srv = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    check(srv >= 0, "news mock socket failed");
+    int yes = 1; setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = 0;
+    check(bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && listen(srv, 16) == 0, "news mock bind failed");
+    socklen_t len = sizeof(addr);
+    check(getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &len) == 0, "news mock getsockname failed");
+    const int port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> mode{0}; // 0=geo succeeds, 1=geo 200 empty -> search fallback, 2=geo 429 -> no search fallback
+    std::atomic<int> search_hits{0};
+    std::jthread server([&] {
+        while (!stop.load()) {
+            pollfd pfd{srv, POLLIN, 0};
+            if (poll(&pfd, 1, 50) <= 0) continue;
+            int c = accept(srv, nullptr, nullptr);
+            if (c < 0) continue;
+            std::string raw; http_protocol::Request req;
+            if (http_protocol::receive(c, raw, req, 2000) == http_protocol::Result::complete) {
+                std::string status = "200 OK", body;
+                if (req.path == "/zip/us/95624") {
+                    body = R"({"post code":"95624","places":[{"place name":"Elk Grove","state abbreviation":"CA"}]})";
+                } else if (req.path.starts_with("/gnews/rss/headlines/section/geo/")) {
+                    if (mode.load() == 0) {
+                        body = R"(<?xml version="1.0"?><rss><channel>
+                            <item><title>Elk Grove park opens - KCRA</title><pubDate>Sat, 05 Dec 2026 12:00:00 -0800</pubDate><source>KCRA</source></item>
+                            <item><title>Elk Grove park opens - KCRA</title><pubDate>Sat, 05 Dec 2026 12:00:00 -0800</pubDate><source>KCRA</source></item>
+                            <item><title>Blocked obituary story - Legacy.com</title><pubDate>Sat, 05 Dec 2026 11:00:00 GMT</pubDate><source>legacy.com</source></item>
+                            <item><title>Sacramento council approves transit plan - CapRadio</title><pubDate>Sat, 05 Dec 2026 10:30:00 -0800</pubDate><source>CapRadio</source></item>
+                        </channel></rss>)";
+                    } else if (mode.load() == 1) {
+                        body = R"(<?xml version="1.0"?><rss><channel></channel></rss>)";
+                    } else {
+                        status = "429 Too Many Requests";
+                        body = "rate limited";
+                    }
+                } else if (req.path.starts_with("/gnews/rss/search")) {
+                    search_hits.fetch_add(1);
+                    body = R"(<?xml version="1.0"?><rss><channel>
+                        <item><title>Fallback regional update - Local News</title><pubDate>Sat, 05 Dec 2026 09:00:00 GMT</pubDate><source>Local News</source></item>
+                    </channel></rss>)";
+                } else if (req.path == "/gnews/rss") {
+                    body = R"(<?xml version="1.0"?><rss><channel>
+                        <item><title>World summit begins - Reuters</title><pubDate>Sat, 05 Dec 2026 12:00:00 GMT</pubDate><source>Reuters</source></item>
+                    </channel></rss>)";
+                } else {
+                    status = "404 Not Found";
+                }
+                const std::string resp = "HTTP/1.1 " + status + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                http_protocol::send_all(c, resp);
+            }
+            close(c);
+        }
+    });
+
+    mock_news_port.store(port);
+    {
+        std::unique_lock lock(g_config_mtx);
+        g_cfg.news_local_query = "95624-1234";
+        g_cfg.news_blacklist = {"legacy.com"};
+        g_cfg.timezone = "America/Los_Angeles";
+    }
+    NewsTicker ticker;
+    ticker.sync();
+    auto st = ticker.get_status_json();
+    check(st.find("\"local_location\":\"Elk Grove, CA\"") != std::string::npos, "ZIP+4 did not geocode to Elk Grove, CA");
+    check(st.find("\"local_count\":2") != std::string::npos, "dedup + blacklist did not yield 2 local headlines");
+    check(st.find("\"global_count\":1") != std::string::npos, "global RSS did not yield 1 headline");
+    check(st.find("\"last_error\":0") != std::string::npos, "successful news sync reported error");
+    check(search_hits.load() == 0, "search endpoint called even though /geo/ succeeded");
+
+    // Mode 1: HTTP 200 empty /geo/ falls back to /rss/search
+    mode.store(1);
+    ticker.sync();
+    st = ticker.get_status_json();
+    check(search_hits.load() == 1 && st.find("Fallback regional update") != std::string::npos, "empty /geo/ did not fall back to search");
+
+    // Mode 2: HTTP 429 on /geo/ must NOT hammer /rss/search
+    mode.store(2);
+    NewsTicker ticker429;
+    ticker429.sync();
+    check(search_hits.load() == 1, "HTTP 429 on /geo/ erroneously hammered /rss/search");
+
+    mock_news_port.store(0);
+    stop.store(true);
+    server.join();
+    close(srv);
+}
+
 int main() {
     try {
         g_logger.level = LogLevel::ERROR;
         check(redact_secrets("pass = mysecret123").find("mysecret123") == std::string::npos, "pass secret leaked");
     check(redact_secrets("ical_url=\"https://cal.example/private token\"").find("private") == std::string::npos, "ical_url secret leaked");
-    test_logger(); test_config(); test_organizer(); test_http(); test_oauth(); test_transfers(); test_calendar_recurrence(); test_lifecycles();
+    check(redact_secrets("Authorization: Bearer s3cr!t@key#1, next").find("s3cr!t@key#1") == std::string::npos, "punctuation Bearer token leaked");
+    check(redact_secrets("pin_hash = \"$argon2id$v=19$secret\"").find("argon2id") == std::string::npos, "pin_hash leaked");
+    check(redact_secrets("https://calendar.google.com/calendar/ical/foo/private-0123456789abcdef/basic.ics").find("0123456789abcdef") == std::string::npos, "private iCal URL token leaked");
+    check(http_protocol::decode_percent("shot+1%20test.png") == "shot+1 test.png", "decode_percent altered literal +");
+    {
+        http_protocol::Request r; r.headers["host"] = "frame.local"; r.headers["origin"] = "http://frame.local:80";
+        check(http_protocol::controller_origin_allowed(r), "default :80 port origin rejected");
+        r.headers["origin"] = "https://frame.local:443";
+        check(http_protocol::controller_origin_allowed(r), "default :443 port origin rejected");
+    }
+    test_logger(); test_config(); test_organizer(); test_http(); test_oauth(); test_transfers(); test_calendar_recurrence(); test_lifecycles(); test_news_zip_and_geo();
         std::cout << "Deep config/PIN, organizer, HTTP, OAuth and download regressions passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

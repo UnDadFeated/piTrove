@@ -28,6 +28,7 @@
 #include "chores_panel.h"
 
 
+#include <curl/curl.h>
 #include <SDL3/SDL.h>
 #include <SDL3_image/SDL_image.h>
 #include <SDL3_ttf/SDL_ttf.h>
@@ -145,7 +146,7 @@ static bool is_item_in_seasonal_window(const MediaItem& item, int window_days) {
         if (i >= parent_name.size()) break;
         int val = 0;
         int digit_count = 0;
-        while (i < parent_name.size() && isdigit(parent_name[i])) {
+        while (i < parent_name.size() && std::isdigit(static_cast<unsigned char>(parent_name[i]))) {
             if (digit_count < 9) {
                 val = val * 10 + (parent_name[i] - '0');
             }
@@ -383,10 +384,10 @@ static SDL_Texture* render_state_to_texture(
         // 4. Draw bias lighting if enabled
         if (has_bias) {
             int bw_l = has_border ? border_w : 0;
-            g_renderer.draw_bias_lighting(rect_l, layout.slideshow_area, primary->avg_r, primary->avg_g, primary->avg_b,
+            g_renderer.draw_bias_lighting(rect_l, left_area, primary->avg_r, primary->avg_g, primary->avg_b,
                 bias_strength, (float)item_timer, anim_speed, style, bw_l, snap_glow_depth);
             int bw_r = has_border ? border_w : 0;
-            g_renderer.draw_bias_lighting(rect_r, layout.slideshow_area, twin->avg_r, twin->avg_g, twin->avg_b,
+            g_renderer.draw_bias_lighting(rect_r, right_area, twin->avg_r, twin->avg_g, twin->avg_b,
                 bias_strength, (float)item_timer, anim_speed, style, bw_r, snap_glow_depth);
         }
 
@@ -998,6 +999,10 @@ static void write_event_log(std::string_view line) {
     g_event_log_bytes += written;
     fflush(g_event_log);
 }
+static std::atomic<bool> g_watchdog_empty{true};
+static std::atomic<bool> g_watchdog_is_video{false};
+static std::atomic<int> g_watchdog_item_idx{0};
+
 static void watchdog_loop() {
     g_logger.info("Watchdog: Software watchdog thread active.");
     g_watchdog_last_time.store(steady_now_ms());
@@ -1005,22 +1010,13 @@ static void watchdog_loop() {
         std::this_thread::sleep_for(std::chrono::seconds(5));
         if (!g_watchdog_running.load()) break;
 
-        // Only enforce watchdog if slideshow is active (not paused, screen not blanked, and playlist not empty)
-        bool paused = g_slideshow_paused.load();
-        bool blanked = g_screen_blanked.load();
-        bool is_video = false;
-        bool empty = false;
-        {
-            std::lock_guard<std::mutex> lk(g_playlist_mtx);
-            empty = g_eligible.empty();
-            if (!empty && current_idx >= 0 && current_idx < std::ssize(g_eligible)) {
-                is_video = (g_eligible[current_idx].type == "video");
-            }
-        }
+        // Read lock-free snapshots so a deadlocked main thread never blocks the watchdog.
+        const bool paused = g_slideshow_paused.load();
+        const bool blanked = g_screen_blanked.load();
+        const bool empty = g_watchdog_empty.load();
+        const bool is_video = g_watchdog_is_video.load();
 
-        // If playing video, SDL3 video decoder controls playback timing, so we skip heartbeat checks
         if (paused || blanked || empty || is_video) {
-            // Keep resetting heartbeat while paused/blanked/playing video
             g_watchdog_last_time.store(steady_now_ms());
             continue;
         }
@@ -1031,18 +1027,23 @@ static void watchdog_loop() {
             delay = g_cfg.transition_delay;
         }
 
-        // Allow up to 3x transition delay or a minimum of 45 seconds before forcing restart
         int64_t elapsed = (steady_now_ms() - g_watchdog_last_time.load()) / 1000;
         int64_t max_silent_time = std::max((int64_t)45, (int64_t)(delay * 3));
         if (elapsed > max_silent_time) {
-            g_logger.error("[WATCHDOG] CRITICAL: Slideshow loop frozen! Last heartbeat was {} seconds ago. Forcing restart...", (int)elapsed);
-            write_event_log(std::format("WATCHDOG_TRIP: elapsed={}s item={}\n", (long)elapsed, current_idx));
-            trigger_error(809); // E809: WATCHDOG_FORCED_RESTART
-            // Restore physical display power before exiting
-            set_display_power(true);
-            sync();
+            const int item_idx = g_watchdog_item_idx.load();
+            const std::string msg = std::format(
+                "[WATCHDOG] CRITICAL: Slideshow loop frozen! Last heartbeat was {}s ago (item={}). Forcing restart...\n",
+                (long)elapsed, item_idx);
+            (void)write(STDERR_FILENO, msg.data(), msg.size());
+            write_event_log(std::format("WATCHDOG_TRIP: elapsed={}s item={}\n", (long)elapsed, item_idx));
+            if (g_event_log) (void)fsync(fileno(g_event_log));
+            // Non-blocking best-effort display unblank without locking display_mutex or calling global sync()
+            if (int fb = open("/sys/class/graphics/fb0/blank", O_WRONLY | O_NONBLOCK | O_CLOEXEC); fb >= 0) {
+                (void)write(fb, "0\n", 2);
+                close(fb);
+            }
             pitrove::safe_mode::record_crash();
-            _exit(99); // Force exit immediately to let Docker compose restart us
+            _exit(99);
         }
     }
     g_logger.info("Watchdog: Software watchdog thread exiting.");
@@ -1156,7 +1157,7 @@ static void keepalive_loop() {
                 }
                 
                 if (ws.has_data) {
-                    g_logger.warn("Keepalive: {}. WiFi: quality={}/{}, signal={}dBm, noise={}dBm, missed_beacons={}u.",
+                    g_logger.warn("Keepalive: {}. WiFi: quality={}/{}, signal={}dBm, noise={}dBm, missed_beacons={}.",
                                   reason.c_str(), ws.quality, 255, ws.signal_dbm, ws.noise_dbm, ws.missed_beacons);
                 } else {
                     g_logger.warn("Keepalive: {}. Start tracking downtime.", reason.c_str());
@@ -1306,6 +1307,8 @@ int main(int argc, char** argv) {
     [[maybe_unused]] auto pid_rc = dprintf(lock_fd, "%d\n", getpid());
 
     {
+        std::error_code run_ec;
+        std::filesystem::create_directories("/app/cache/run", run_ec);
         int ev_fd = open("/app/cache/run/events.log", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (ev_fd >= 0) {
             struct stat ev_st{};
@@ -1344,9 +1347,10 @@ int main(int argc, char** argv) {
     sigaction(SIGINT, &sa_term, nullptr);
     std::set_terminate(terminate_handler);
 
-    g_logger.info("=== piTrove v{} started {} ===", VERSION, get_timestamp().c_str());
+    // Initialize libcurl globally while single-threaded before any worker threads spawn.
+    curl_global_init(CURL_GLOBAL_DEFAULT);
 
-    // --- Config ---
+    // --- Config (single-threaded before spawning logger or monitor threads) ---
     g_cfg.parse_args(argc, argv);
     if (config_path.empty()) {
         const char* candidates[] = {"/app/config/config.toml", "config/config.toml", "src/config/config.toml",
@@ -1355,39 +1359,80 @@ int main(int argc, char** argv) {
             if (file_exists(c)) { config_path = c; break; }
         }
     }
+    bool config_loaded_ok = false;
     if (!config_path.empty()) {
-        g_logger.info("Loading config: {}", config_path.c_str());
-        if (!g_cfg.load(config_path)) g_logger.warn("Failed to load config from {}, using defaults", config_path.c_str());
-    } else {
-        g_logger.warn("No config file found, using defaults");
+        config_loaded_ok = g_cfg.load(config_path);
     }
 
-    std::jthread thermal_thread;
-    spawn_thread_safe(thermal_thread, "thermal", pitrove::thermal::monitor_thread);
-
-    // Apply the configured timezone to libc. The container ships tzdata but sets no TZ
-    // environment variable, so every localtime_r() call was resolving to UTC. That made
-    // the watchman's day-rollover fire at 00:00 UTC (17:00 in America/Los_Angeles) and ran
-    // the full daily rescan in the middle of the evening. Absent/empty timezone = unchanged.
+    // Apply the configured timezone to libc while still single-threaded (setenv is MT-Unsafe).
     if (!g_cfg.timezone.empty()) {
         setenv("TZ", g_cfg.timezone.c_str(), 1);
         tzset();
-        g_logger.info("Timezone set to '{}'", g_cfg.timezone.c_str());
     }
 
-    
     // Initialize auth subsystem
     pitrove::auth::init();
 
-    // Check for safe mode due to crash loops
+    // Check for safe mode due to crash loops (still single-threaded)
     const bool safe_mode_active = pitrove::safe_mode::should_enter_safe_mode();
     if (safe_mode_active) {
         g_cfg.ken_burns = false;
         g_cfg.bias_lighting = false;
         g_cfg.blurred_background = false;
         g_cfg.diagnostics_hud_enabled = true;
-        g_logger.warn("Entering safe mode due to repeated crashes");
     }
+
+    // Probe DRM and apply SDL KMSDRM environment variables while still single-threaded.
+    std::string startup_drm_log;
+    bool startup_drm_found = false;
+    std::string startup_probed_card = "/dev/dri/card1";
+    int startup_probed_card_idx = 1;
+    std::string startup_probed_conn = "HDMI-A-1";
+    {
+        if (g_cfg.drm_card == "auto" || g_cfg.drm_connector == "auto") {
+            std::string card;
+            int card_idx = -1;
+            std::string conn = probe_connected_connector(card, card_idx);
+            if (!conn.empty() && !card.empty() && card_idx >= 0) {
+                startup_probed_card = card;
+                startup_probed_card_idx = card_idx;
+                startup_probed_conn = conn;
+                startup_drm_found = true;
+            }
+        }
+        std::string final_card = (g_cfg.drm_card == "auto") ? startup_probed_card : g_cfg.drm_card;
+        std::string final_connector = (g_cfg.drm_connector == "auto") ? startup_probed_conn : g_cfg.drm_connector;
+        setenv("SDL_VIDEO_KMSDRM_DEVICE", final_card.c_str(), 1);
+        std::string index_str;
+        if (g_cfg.drm_card == "auto") {
+            index_str = std::format("{}", startup_probed_card_idx);
+        } else {
+            size_t last_num = g_cfg.drm_card.find_last_of("0123456789");
+            if (last_num != std::string::npos) {
+                size_t first_num = last_num;
+                while (first_num > 0 && std::isdigit(static_cast<unsigned char>(g_cfg.drm_card[first_num - 1]))) {
+                    first_num--;
+                }
+                index_str = g_cfg.drm_card.substr(first_num, last_num - first_num + 1);
+            } else {
+                index_str = "1";
+            }
+        }
+        setenv("SDL_KMSDRM_DEVICE_INDEX", index_str.c_str(), 1);
+        g_cfg.drm_card = final_card;
+        g_cfg.drm_connector = final_connector;
+        startup_drm_log = std::format("KMSDRM Auto-Config: Using card {} (index {}), connector {}", final_card, index_str, final_connector);
+    }
+
+    g_logger.info("=== piTrove v{} started {} ===", VERSION, get_timestamp().c_str());
+    if (!config_path.empty()) {
+        g_logger.info("Loading config: {}", config_path.c_str());
+        if (!config_loaded_ok) g_logger.warn("Failed to load config from {}, using defaults", config_path.c_str());
+    } else {
+        g_logger.warn("No config file found, using defaults");
+    }
+    if (!g_cfg.timezone.empty()) g_logger.info("Timezone set to '{}'", g_cfg.timezone.c_str());
+    if (safe_mode_active) g_logger.warn("Entering safe mode due to repeated crashes");
 
     // Verify media root is read-only if enforced
     if (g_cfg.enforce_read_only_media && !g_cfg.media_dir.empty()) {
@@ -1482,53 +1527,17 @@ int main(int argc, char** argv) {
         clear_error(101);
     }
 
-    // --- Dynamic DRM Probing and Environment Setup ---
-    {
-        std::lock_guard lock(g_config_mtx);
-        std::string probed_card = "/dev/dri/card1";
-        int probed_card_index = 1;
-        std::string probed_connector = "HDMI-A-1";
-        if (g_cfg.drm_card == "auto" || g_cfg.drm_connector == "auto") {
-            std::string card;
-            int card_idx = -1;
-            std::string conn = probe_connected_connector(card, card_idx);
-            if (!conn.empty() && !card.empty() && card_idx >= 0) {
-                probed_card = card;
-                probed_card_index = card_idx;
-                probed_connector = conn;
-                g_logger.info("DRM Probe: Found active connected connector {} on {} (index {})", conn.c_str(), card.c_str(), card_idx);
-            } else {
-                g_logger.warn("DRM Probe: No connected connector found. Using default fallbacks: {}, connector: {}", probed_card.c_str(), probed_connector.c_str());
-            }
-        }
-
-        std::string final_card = (g_cfg.drm_card == "auto") ? probed_card : g_cfg.drm_card;
-        std::string final_connector = (g_cfg.drm_connector == "auto") ? probed_connector : g_cfg.drm_connector;
-
-        setenv("SDL_VIDEO_KMSDRM_DEVICE", final_card.c_str(), 1);
-
-        std::string index_str;
-        if (g_cfg.drm_card == "auto") {
-            index_str = std::format("{}", probed_card_index);
-        } else {
-            size_t last_num = g_cfg.drm_card.find_last_of("0123456789");
-            if (last_num != std::string::npos) {
-                size_t first_num = last_num;
-                while (first_num > 0 && std::isdigit(g_cfg.drm_card[first_num - 1])) {
-                    first_num--;
-                }
-                index_str = g_cfg.drm_card.substr(first_num, last_num - first_num + 1);
-            } else {
-                index_str = "1";
-            }
-        }
-        setenv("SDL_KMSDRM_DEVICE_INDEX", index_str.c_str(), 1);
-
-        g_cfg.drm_card = final_card;
-        g_cfg.drm_connector = final_connector;
-
-        g_logger.info("KMSDRM Auto-Config: Using card {} (index {}), connector {}", final_card.c_str(), index_str.c_str(), final_connector.c_str());
+    if (startup_drm_found) {
+        g_logger.info("DRM Probe: Found active connected connector {} on {} (index {})",
+                      startup_probed_conn.c_str(), startup_probed_card.c_str(), startup_probed_card_idx);
+    } else {
+        g_logger.info("DRM Probe: Using configured/default connector {} on {}",
+                      g_cfg.drm_connector.c_str(), g_cfg.drm_card.c_str());
     }
+    g_logger.info("{}", startup_drm_log);
+
+    std::jthread thermal_thread;
+    spawn_thread_safe(thermal_thread, "thermal", pitrove::thermal::monitor_thread);
 
     // --- SDL3 Init ---
     g_logger.info("Initializing SDL3 ({}x{})...", g_cfg.screen_w, g_cfg.screen_h);
@@ -1692,7 +1701,7 @@ int main(int argc, char** argv) {
 
         auto scan_end = std::chrono::steady_clock::now();
         auto scan_ms = std::chrono::duration_cast<std::chrono::milliseconds>(scan_end - scan_start).count();
-        g_logger.info("Scan complete: {} items in {}d ms", std::ssize(g_scanned_items), (long)scan_ms);
+        g_logger.info("Scan complete: {} items in {} ms", std::ssize(g_scanned_items), (long)scan_ms);
 
         // --- PHASE 2: CACHE (bulk transaction, render at 0.1s intervals) ---
         g_logger.info("Phase 2: Caching metadata...");
@@ -1778,11 +1787,11 @@ int main(int argc, char** argv) {
             int gc = 0;
             size_t idx = 0;
             while (idx < parent_name.size() && gc < 2) {
-                while (idx < parent_name.size() && !isdigit(parent_name[idx])) idx++;
+                while (idx < parent_name.size() && !std::isdigit(static_cast<unsigned char>(parent_name[idx]))) idx++;
                 if (idx >= parent_name.size()) break;
                 int val = 0;
                 int digit_count = 0;
-                while (idx < parent_name.size() && isdigit(parent_name[idx])) {
+                while (idx < parent_name.size() && std::isdigit(static_cast<unsigned char>(parent_name[idx]))) {
                     if (digit_count < 9) {
                         val = val * 10 + (parent_name[idx] - '0');
                     }
@@ -1910,7 +1919,13 @@ int main(int argc, char** argv) {
     }
 
     // Initialize background preload queue
-    g_preload = new PreloadQueue(g_cfg.preload_capacity, g_cfg.preload_workers, g_renderer.sdl_renderer);
+    int preload_cap = 4, preload_workers = 2;
+    {
+        std::shared_lock lk(g_config_mtx);
+        preload_cap = g_cfg.preload_capacity;
+        preload_workers = g_cfg.preload_workers;
+    }
+    g_preload = new PreloadQueue(preload_cap, preload_workers, g_renderer.sdl_renderer);
     g_preload->start();
 
     {
@@ -2003,6 +2018,7 @@ int main(int argc, char** argv) {
             if (settings != applied_playlist_settings && rebuild_playlist(settings))
                 applied_playlist_settings = settings;
             if (g_preload) g_preload->cancel_all();
+            if (!video.started && (g_video_decoder.is_running() || g_video_decoder.has_frames())) stop_video();
             if (transitioning) {
                 cancel_transition();
                 transitioning = true;
@@ -2041,32 +2057,52 @@ int main(int argc, char** argv) {
                 w_time = g_cfg.wake_time;
                 tz_name = g_cfg.timezone;
             }
-            if (!s_time.empty() && !w_time.empty()) {
-                int s_h = 0, s_m = 0, w_h = 0, w_m = 0;
-                int now_h = 0, now_m = 0;
-                if (sscanf(s_time.c_str(), "%d:%d", &s_h, &s_m) == 2 &&
-                    sscanf(w_time.c_str(), "%d:%d", &w_h, &w_m) == 2 &&
-                    display_local_hm(std::time(nullptr), tz_name, now_h, now_m)) {
-                    int now_mins = now_h * 60 + now_m;
-                    int sleep_mins = s_h * 60 + s_m;
-                    int wake_mins = w_h * 60 + w_m;
-
-                    bool inside_sleep_window = false;
-                    if (sleep_mins > wake_mins) { // e.g. 23:00 to 07:00
-                        inside_sleep_window = (now_mins >= sleep_mins || now_mins < wake_mins);
-                    } else if (sleep_mins < wake_mins) { // e.g. 13:00 to 15:00
-                        inside_sleep_window = (now_mins >= sleep_mins && now_mins < wake_mins);
+            static bool scheduled_asleep = false;
+            int s_h = 0, s_m = 0, w_h = 0, w_m = 0;
+            int now_h = 0, now_m = 0;
+            const bool valid_schedule = !s_time.empty() && !w_time.empty() &&
+                sscanf(s_time.c_str(), "%d:%d", &s_h, &s_m) == 2 &&
+                sscanf(w_time.c_str(), "%d:%d", &w_h, &w_m) == 2 &&
+                s_h >= 0 && s_h <= 23 && s_m >= 0 && s_m <= 59 &&
+                w_h >= 0 && w_h <= 23 && w_m >= 0 && w_m <= 59 &&
+                (s_h * 60 + s_m) != (w_h * 60 + w_m);
+            if (!valid_schedule) {
+                if (scheduled_asleep) {
+                    scheduled_asleep = false;
+                    g_logger.info("SCHEDULE_WAKE: Sleep schedule cleared. Turning on display power.");
+                    if (set_display_power(true)) {
+                        std::string prefix;
+                        { std::shared_lock lk(g_config_mtx); prefix = g_cfg.mqtt_topic_prefix; }
+                        mqtt_publish(prefix + "/status/screen", "ON", true);
                     }
+                }
+            } else if (display_local_hm(std::time(nullptr), tz_name, now_h, now_m)) {
+                int now_mins = now_h * 60 + now_m;
+                int sleep_mins = s_h * 60 + s_m;
+                int wake_mins = w_h * 60 + w_m;
 
-                    static bool scheduled_asleep = false;
-                    if (inside_sleep_window && !scheduled_asleep) {
-                        scheduled_asleep = true;
-                        g_logger.info("SCHEDULE_SLEEP: Sleep time {} reached. Turning off display power.", s_time.c_str());
-                        set_display_power(false);
-                    } else if (!inside_sleep_window && scheduled_asleep) {
-                        scheduled_asleep = false;
-                        g_logger.info("SCHEDULE_WAKE: Wake time {} reached. Turning on display power.", w_time.c_str());
-                        set_display_power(true);
+                bool inside_sleep_window = false;
+                if (sleep_mins > wake_mins) { // e.g. 23:00 to 07:00
+                    inside_sleep_window = (now_mins >= sleep_mins || now_mins < wake_mins);
+                } else if (sleep_mins < wake_mins) { // e.g. 13:00 to 15:00
+                    inside_sleep_window = (now_mins >= sleep_mins && now_mins < wake_mins);
+                }
+
+                if (inside_sleep_window && !scheduled_asleep) {
+                    scheduled_asleep = true;
+                    g_logger.info("SCHEDULE_SLEEP: Sleep time {} reached. Turning off display power.", s_time.c_str());
+                    if (set_display_power(false)) {
+                        std::string prefix;
+                        { std::shared_lock lk(g_config_mtx); prefix = g_cfg.mqtt_topic_prefix; }
+                        mqtt_publish(prefix + "/status/screen", "OFF", true);
+                    }
+                } else if (!inside_sleep_window && scheduled_asleep) {
+                    scheduled_asleep = false;
+                    g_logger.info("SCHEDULE_WAKE: Wake time {} reached. Turning on display power.", w_time.c_str());
+                    if (set_display_power(true)) {
+                        std::string prefix;
+                        { std::shared_lock lk(g_config_mtx); prefix = g_cfg.mqtt_topic_prefix; }
+                        mqtt_publish(prefix + "/status/screen", "ON", true);
                     }
                 }
             }
@@ -2178,6 +2214,8 @@ int main(int argc, char** argv) {
                 case 4:
                     if (g_overlay) {
                         g_overlay->menu_active = false;
+                        g_overlay->keyboard_active = false;
+                        g_overlay->keyboard_input.clear();
                     }
                     break;
             }
@@ -2194,11 +2232,18 @@ int main(int argc, char** argv) {
                         { std::shared_lock lk(g_config_mtx); prefix = g_cfg.mqtt_topic_prefix; }
                         mqtt_publish(prefix + "/status/screen", "ON", true);
                     }
-                    if (g_overlay && g_overlay->menu_active) {
+                    if (g_overlay && g_overlay->pin_active) {
+                        if (event.key.key == SDLK_ESCAPE) {
+                            g_overlay->pin_active = false;
+                            g_overlay->pin_input.clear();
+                        }
+                    } else if (g_overlay && (g_overlay->menu_active || g_overlay->keyboard_active)) {
                         switch (event.key.key) {
                             case SDLK_ESCAPE:
                             case SDLK_Q:
                                 g_overlay->menu_active = false;
+                                g_overlay->keyboard_active = false;
+                                g_overlay->keyboard_input.clear();
                                 break;
                             case SDLK_UP:
                                 g_overlay->menu_selected = (g_overlay->menu_selected - 1 + 5) % 5;
@@ -2230,7 +2275,20 @@ int main(int argc, char** argv) {
                     }
                     if (event.button.button == SDL_BUTTON_RIGHT) {
                         if (g_overlay) {
-                            g_overlay->menu_active = !g_overlay->menu_active;
+                            if (g_overlay->menu_active || g_overlay->keyboard_active) {
+                                g_overlay->menu_active = false;
+                                g_overlay->keyboard_active = false;
+                                g_overlay->keyboard_input.clear();
+                            } else {
+                                std::string stored_pin;
+                                { std::shared_lock<std::shared_mutex> lk(g_config_mtx); stored_pin = g_cfg.pin_hash.empty() ? g_cfg.dashboard_pin : g_cfg.pin_hash; }
+                                if (!stored_pin.empty() && !g_overlay->pin_unlocked) {
+                                    g_overlay->pin_active = true;
+                                    g_logger.info("TOUCH_INPUT: PIN required before opening quick menu.");
+                                } else {
+                                    g_overlay->menu_active = true;
+                                }
+                            }
                         }
                     } else if (event.button.button == SDL_BUTTON_LEFT) {
                         if (g_overlay) {
@@ -2350,15 +2408,17 @@ int main(int argc, char** argv) {
             std::lock_guard lock(g_playlist_mtx);
             if (cmd == 5 && !g_eligible.empty()) {
                 const int count = std::ssize(g_eligible);
-                for (int i = 1; i < count; ++i) {
+                bool jumped = false;
+                for (int i = 1; i <= count; ++i) {
                     const int index = (current_idx + i) % count;
                     if (g_eligible[index].type == "video") {
-                        std::swap(g_eligible[(current_idx + 1) % count], g_eligible[index]);
+                        current_idx = index;
                         ++playlist_generation;
+                        jumped = true;
                         break;
                     }
                 }
-                cmd = 1;
+                cmd = jumped ? 0 : 1;
             }
             playlist_replaced = playlist_generation != observed_generation;
             const bool pair_portraits = cmd != 1 && cmd != 2 &&
@@ -2379,8 +2439,14 @@ int main(int argc, char** argv) {
             cancel_transition();
             transitioning = !same_photo;
             photo_retry_at = {};
-            if (playlist_replaced && g_preload) g_preload->cancel_all();
+            if (playlist_replaced) {
+                if (g_preload) g_preload->cancel_all();
+                if (!video.started && (g_video_decoder.is_running() || g_video_decoder.has_frames())) stop_video();
+            }
         }
+        g_watchdog_empty.store(selection.count == 0);
+        g_watchdog_is_video.store(selection.count > 0 && selection.item.type == "video");
+        g_watchdog_item_idx.store(selection.index);
 
         if (!selection.count) {
             if (!showing_empty) {
@@ -2439,9 +2505,9 @@ int main(int argc, char** argv) {
             if (layout.show_chores)
                 render_chores_panel(g_renderer.sdl_renderer, font, path, layout.chores_area, g_renderer.screen_w, layout.content_top);
             if (layout.show_calendar)
-                g_calendar.render(g_renderer.sdl_renderer, font, path, layout.calendar_area, g_renderer.screen_w);
+                g_calendar.render(g_renderer.sdl_renderer, font, path, layout.calendar_area, g_renderer.screen_w, layout.content_top);
             if (layout.show_stocks)
-                g_stock_streamer.render(g_renderer.sdl_renderer, font, path, layout.stocks_area, g_renderer.screen_w);
+                g_stock_streamer.render(g_renderer.sdl_renderer, font, path, layout.stocks_area, g_renderer.screen_w, layout.content_top);
             if (layout.show_news)
                 g_news_ticker.render(g_renderer.sdl_renderer, font, path, layout.news_area, g_renderer.screen_w);
         };
@@ -2449,6 +2515,10 @@ int main(int argc, char** argv) {
         if (is_video) {
             try {
                 if (transitioning) cancel_transition();
+                if (first_photo_fade) {
+                    first_photo_fade = false;
+                    g_renderer.cleanup_splash();
+                }
                 if (!video.started) {
                     if (g_video_decoder.get_current_path() == selection.item.path &&
                         g_video_decoder.has_start_failed()) {
@@ -2527,7 +2597,7 @@ int main(int argc, char** argv) {
                 const bool buffering = !video.displayed_pts && !g_video_decoder.is_eof() &&
                     g_video_decoder.frame_queue_size() < std::min<size_t>(12, g_video_decoder.get_max_queued_frames());
                 if (buffering && !g_video_stall_ts) g_video_stall_ts = ticks;
-                const bool got_frame = !paused && frame_due &&
+                bool got_frame = !paused && frame_due &&
                     (!buffering || ticks - g_video_stall_ts >= 1000) && g_video_decoder.get_frame(frame);
                 if (got_frame) {
                     if (!video.displayed_pts) {
@@ -2559,6 +2629,9 @@ int main(int argc, char** argv) {
                     video.last_frame_duration_ms = frame.duration > 0.0 ? 1000.0 * frame.duration : frame_ms;
                     g_video_decoder.set_displayed_pts(frame.pts);
                     g_video_stall_ts = 0;
+                    if (frame.width <= 0 || frame.height <= 0) {
+                        got_frame = false;
+                    } else {
                     SDL_PixelFormat target_fmt = frame.is_nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_RGBA32;
                     if (!g_video_tex || g_video_tex_w != frame.width || g_video_tex_h != frame.height ||
                         g_video_tex_fmt != target_fmt || g_video_colorspace != frame.colorspace) {
@@ -2604,6 +2677,7 @@ int main(int argc, char** argv) {
                     if (!video.fallback_due_at || ticks > video.fallback_due_at + 1000.0)
                         video.fallback_due_at = ticks;
                     video.fallback_due_at += frame_ms;
+                    }
                 }
 
                 if (g_video_decoder.is_eof() && !g_video_decoder.has_frames()) {
@@ -2633,7 +2707,11 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                if (got_frame || paused || !video.drew_frame) {
+                static Uint64 last_video_present_ms = 0;
+                const bool interactive_overlay = g_overlay && (g_overlay->nav_overlay_active || g_overlay->menu_active || g_overlay->pin_active || g_overlay->keyboard_active);
+                const bool want_ui_redraw = g_screenshot_pending.load() ||
+                    ((layout.show_news || interactive_overlay) && (ticks - last_video_present_ms >= 16));
+                if (got_frame || paused || !video.drew_frame || want_ui_redraw) {
                     g_renderer.clear(0, 0, 0, 255);
                     if (g_video_tex) {
                         SDL_RenderTextureRotated(g_renderer.sdl_renderer, g_video_tex, nullptr, &video.destination,
@@ -2647,8 +2725,9 @@ int main(int argc, char** argv) {
                             true, active_fps, nullptr, nullptr, remaining, &layout.slideshow_area);
                     }
                     g_renderer.present();
+                    last_video_present_ms = SDL_GetTicks();
                     video.drew_frame = true;
-                    if (got_frame) video.last_frame_at = SDL_GetTicks();
+                    if (got_frame) video.last_frame_at = last_video_present_ms;
                 }
                 SDL_Delay(paused ? 16 : 1);
             } catch (const std::exception& error) {
@@ -2670,7 +2749,7 @@ int main(int argc, char** argv) {
                 const auto load_photo = [&](const std::string& path) {
                     auto data = g_preload ? g_preload->try_dequeue(path) : nullptr;
                     if (!data || !data->valid) data = ImageLoader::load(path);
-                    ImageLoader::load_texture(data.get(), g_renderer.sdl_renderer);
+                    if (data && !data->texture) ImageLoader::load_texture(data.get(), g_renderer.sdl_renderer);
                     return data;
                 };
                 next_data = load_photo(selection.item.path);
@@ -2879,10 +2958,10 @@ int main(int argc, char** argv) {
                 if (has_bias) {
                     int glow = snap_glow_depth;
                     int bw_l = has_border ? border_w : 0;
-                    g_renderer.draw_bias_lighting(rect_l, layout.slideshow_area, current_data->avg_r, current_data->avg_g, current_data->avg_b,
+                    g_renderer.draw_bias_lighting(rect_l, left_area, current_data->avg_r, current_data->avg_g, current_data->avg_b,
                         bias_strength, (float)item_timer, anim_speed, style, bw_l, glow);
                     int bw_r = has_border ? border_w : 0;
-                    g_renderer.draw_bias_lighting(rect_r, layout.slideshow_area, current_twin_data->avg_r, current_twin_data->avg_g, current_twin_data->avg_b,
+                    g_renderer.draw_bias_lighting(rect_r, right_area, current_twin_data->avg_r, current_twin_data->avg_g, current_twin_data->avg_b,
                         bias_strength, (float)item_timer, anim_speed, style, bw_r, glow);
                 }
 
@@ -2975,13 +3054,17 @@ int main(int argc, char** argv) {
 
             const auto font_path = g_overlay ? g_overlay->get_font_path() : std::string{};
             auto* font = g_overlay ? g_overlay->get_font_renderer() : nullptr;
+            if (!rendered && !has_photo) {
+                g_renderer.clear(0, 0, 0, 255);
+                rendered = true;
+            }
             if (rendered && !reuse_scene && font) {
                 if (layout.show_chores)
                     render_chores_panel(g_renderer.sdl_renderer, font, font_path, layout.chores_area, g_renderer.screen_w, layout.content_top);
                 if (layout.show_calendar)
-                    g_calendar.render(g_renderer.sdl_renderer, font, font_path, layout.calendar_area, g_renderer.screen_w);
+                    g_calendar.render(g_renderer.sdl_renderer, font, font_path, layout.calendar_area, g_renderer.screen_w, layout.content_top);
                 if (layout.show_stocks)
-                    g_stock_streamer.render(g_renderer.sdl_renderer, font, font_path, layout.stocks_area, g_renderer.screen_w);
+                    g_stock_streamer.render(g_renderer.sdl_renderer, font, font_path, layout.stocks_area, g_renderer.screen_w, layout.content_top);
             }
             if (capture_scene) {
                 SDL_SetRenderTarget(g_renderer.sdl_renderer, nullptr);
@@ -3047,6 +3130,10 @@ int main(int argc, char** argv) {
                 g_preload->enqueue(photo);
                 g_preload->enqueue(twin);
                 if (!warm_video.empty()) {
+                    if (!video.started && (g_video_decoder.is_running() || g_video_decoder.has_frames()) &&
+                        g_video_decoder.get_current_path() != warm_video) {
+                        stop_video();
+                    }
                     int width, height;
                     {
                         std::shared_lock lock(g_config_mtx);
@@ -3094,7 +3181,7 @@ int main(int argc, char** argv) {
 
             if (now_ticks < next_target_ticks) {
                 SDL_Delay((Uint32)(next_target_ticks - now_ticks));
-            } else {
+            } else if (target_fps < 60) {
                 SDL_Delay(1);
             }
         }
@@ -3112,18 +3199,16 @@ int main(int argc, char** argv) {
 
     stop_video();
 
-    // Stop background HTTP server
+    // Stop integration workers first so any in-flight sync cancels before joining HTTP handlers
     g_watchman_thread.request_stop();
-    stop_http_server();
     g_news_ticker.stop();
     g_calendar.stop();
     g_stock_streamer.stop();
-    
+    g_google_photos.stop();
+    stop_http_server();
+
     // Stop background MQTT client safely
     stop_mqtt_client();
-
-    // Stop background Google Photos sync thread safely
-    g_google_photos.stop();
     
     // Stop background preprocessing worker thread safely
     stop_preprocess_worker();
@@ -3164,6 +3249,7 @@ int main(int argc, char** argv) {
     if (g_cache) { delete g_cache; g_cache = nullptr; }
     photo_scene.reset();
     g_renderer.cleanup();
+    curl_global_cleanup();
 
     flock(lock_fd, LOCK_UN); close(lock_fd);
     // Join thermal monitoring thread (already signaled at shutdown start)

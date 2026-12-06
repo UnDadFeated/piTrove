@@ -11,8 +11,8 @@ services:
     user: "${PITROVE_UID:-1000}:${PITROVE_GID:-1000}"
     group_add:
       - "${PITROVE_VIDEO_GID:-44}"
-      - "${PITROVE_RENDER_GID:-107}"
-      - "${PITROVE_INPUT_GID:-104}"
+      - "${PITROVE_RENDER_GID:-992}"
+      - "${PITROVE_INPUT_GID:-996}"
       - "${PITROVE_AUDIO_GID:-29}"
     cap_drop:
       - ALL

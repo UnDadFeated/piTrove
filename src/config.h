@@ -9,10 +9,10 @@
 
 struct Config {
     Config();
-    std::string media_dir;
-    std::string cache_dir;
-    std::string log_dir;
-    std::string splash_file;
+    std::string media_dir{"/app/media"};
+    std::string cache_dir{"/app/cache"};
+    std::string log_dir{"/app/logs"};
+    std::string splash_file{"src/splash.png"};
     int     screen_w{1920};
     int     screen_h{1080};
     bool    fullscreen{false};
@@ -129,7 +129,7 @@ struct Config {
     std::string pin_hash{""};
 
     // [collage]
-    bool    collage_enabled{true};
+    bool    collage_enabled{false};
 
     // [display] advanced
     bool    auto_display_rotation{false}; // Deprecated/Ignored in Modesetting DRM pipeline
@@ -179,7 +179,7 @@ struct Config {
 
     // [mqtt]
     bool        mqtt_enabled{false};
-    std::string mqtt_broker{"192.168.4.111"};
+    std::string mqtt_broker{"localhost"};
     int         mqtt_port{1883};
     std::string mqtt_user{""};
     std::string mqtt_pass{""};
@@ -209,7 +209,7 @@ struct Config {
     int         news_font_size{12};
 
     // [stockstreamer]
-    bool                     stockstreamer_enabled{true};
+    bool                     stockstreamer_enabled{false};
     std::string              stockstreamer_preset{"sp500_top10"};
     int                      stockstreamer_refresh_seconds{10};
     std::vector<std::string> stockstreamer_symbols{"NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "BRK-B", "TSLA", "AVGO", "JPM"};

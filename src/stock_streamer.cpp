@@ -36,7 +36,6 @@ bool us_market_open(std::chrono::system_clock::time_point now) {
 struct QuoteRequest {
     std::string url;
     std::string body;
-    http_transfer::TextBuffer buffer{&body, 256 * 1024};
     CURL* handle = nullptr;
     bool success = false;
 };
@@ -46,14 +45,17 @@ void fetch_quotes(std::vector<QuoteRequest>& requests, const std::atomic<bool>* 
     const std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)> multi(curl_multi_init(), curl_multi_cleanup);
     if (!multi) return;
     curl_multi_setopt(multi.get(), CURLMOPT_MAX_TOTAL_CONNECTIONS, 6L);
+    std::vector<http_transfer::TextBuffer> buffers;
+    buffers.reserve(requests.size());
     for (auto& request : requests) {
+        buffers.push_back({&request.body, 256 * 1024});
         auto* curl = curl_easy_init();
         if (!curl) continue;
         http_transfer::configure_public_https(curl);
         http_transfer::set_cancel_flag(curl, running);
         curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, http_transfer::append_text);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &request.buffer);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffers.back());
         curl_easy_setopt(curl, CURLOPT_PRIVATE, &request);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
@@ -253,10 +255,22 @@ void StockStreamer::fetch_once(uint64_t generation) {
         configured_symbols = g_cfg.stockstreamer_symbols;
         configured_crypto = g_cfg.stockstreamer_crypto;
     }
-    const auto symbols = configured_symbols.empty()
+    std::vector<std::string> symbols;
+    const auto& raw_symbols = configured_symbols.empty()
         ? std::vector<std::string>{"NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "BRK-B", "TSLA", "AVGO", "JPM"}
         : configured_symbols;
+    for (const auto& s : raw_symbols) {
+        const std::string clean = trim(s);
+        if (clean.empty()) continue;
+        if (std::find(symbols.begin(), symbols.end(), clean) != symbols.end()) continue;
+        symbols.push_back(clean);
+        if (symbols.size() >= 24) break;
+    }
+    if (symbols.empty()) {
+        symbols = {"NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "BRK-B", "TSLA", "AVGO", "JPM"};
+    }
     const auto crypto_sym = configured_crypto.empty() ? "BTC-USD" : configured_crypto;
+    const std::string yahoo_crypto_sym = (crypto_sym == "BTC") ? "BTC-USD" : crypto_sym;
     std::vector<StockQuote> old_stocks;
     {
         std::shared_lock lock(m_quotes_mtx);
@@ -269,7 +283,7 @@ void StockStreamer::fetch_once(uint64_t generation) {
             (extended_hours ? "?interval=1m&range=1d&includePrePost=true" : "?interval=1m&range=1d");
     };
     for (size_t i = 0; i < symbols.size(); ++i) requests[i].url = chart(symbols[i], true);
-    requests.back().url = chart(crypto_sym, false);
+    requests.back().url = chart(yahoo_crypto_sym, false);
     fetch_quotes(requests, &m_allow_io);
 
     std::vector<StockQuote> fetched_stocks;
@@ -444,7 +458,7 @@ std::string StockStreamer::get_status_json() const {
     return ss.str();
 }
 
-void StockStreamer::render(SDL_Renderer* renderer, FontRenderer* font_renderer, const std::string& font_path, const SDL_Rect& bounds, int screen_w) {
+void StockStreamer::render(SDL_Renderer* renderer, FontRenderer* font_renderer, const std::string& font_path, const SDL_Rect& bounds, int screen_w, int content_top) {
     if (!renderer || !font_renderer || bounds.h <= 0 || bounds.w <= 0) return;
 
     const InfopanelClip clip(renderer, bounds);
@@ -466,9 +480,10 @@ void StockStreamer::render(SDL_Renderer* renderer, FontRenderer* font_renderer, 
     SDL_FRect top_div = { (float)bounds.x, (float)bounds.y, (float)bounds.w, 1.0f };
     SDL_RenderFillRect(renderer, &top_div);
 
-    int title_font_size  = (int)round(12.0 * screen_w / 1920.0);
-    int col_hdr_size     = (int)round(9.0 * screen_w / 1920.0);
-    int row_font_size    = (int)round(10.0 * screen_w / 1920.0);
+    const auto px = [screen_w](int value) { return panel_px(value, screen_w); };
+    int title_font_size  = px(12);
+    int col_hdr_size     = px(9);
+    int row_font_size    = px(10);
 
     const auto title_font_owner = font_renderer->load_font(font_path, title_font_size);
     FontHandle& title_font = *title_font_owner;
@@ -477,25 +492,32 @@ void StockStreamer::render(SDL_Renderer* renderer, FontRenderer* font_renderer, 
     const auto row_font_owner = font_renderer->load_font(font_path, row_font_size);
     FontHandle& row_font = *row_font_owner;
 
-    int pad_x = bounds.x + (int)round(10.0 * screen_w / 1920.0);
-    int cur_y = bounds.y + (int)round(8.0 * screen_w / 1920.0);
+    int pad_x = bounds.x + px(10);
+    int cur_y = std::max(bounds.y, content_top) + px(8);
 
     // Tightly-packed column positions (calibrated inside physical matte X <= 1860)
     int x_stock = pad_x;
-    int x_price = pad_x + (int)round(38.0 * screen_w / 1920.0);
-    int x_chg   = pad_x + (int)round(94.0 * screen_w / 1920.0);
-    int x_pct   = pad_x + (int)round(144.0 * screen_w / 1920.0);
-    int x_ah    = pad_x + (int)round(198.0 * screen_w / 1920.0);
+    int x_price = pad_x + px(38);
+    int x_chg   = pad_x + px(94);
+    int x_pct   = pad_x + px(144);
+    int x_ah    = pad_x + px(198);
     int usable_w = bounds.w - (pad_x - bounds.x) * 2;
+    const int right_edge = pad_x + usable_w;
+    const int col_gap = px(2);
+    const int w_stock = std::max(1, x_price - x_stock - col_gap);
+    const int w_price = std::max(1, x_chg - x_price - col_gap);
+    const int w_chg   = std::max(1, x_pct - x_chg - col_gap);
+    const int w_pct   = std::max(1, x_ah - x_pct - col_gap);
+    const int w_ah    = std::max(1, right_edge - x_ah);
 
     // Section 1 Header: STOCKS / S&P 500 TOP 10
-    int dot_r = (int)round(3.0 * screen_w / 1920.0);
-    SDL_FRect dot_rect = { (float)pad_x, (float)(cur_y + 2), (float)(dot_r * 2), (float)(dot_r * 2) };
+    int dot_r = px(3);
+    SDL_FRect dot_rect = { (float)pad_x, (float)(cur_y + px(2)), (float)(dot_r * 2), (float)(dot_r * 2) };
     SDL_SetRenderDrawColor(renderer, 140, 150, 165, 255);
     SDL_RenderFillRect(renderer, &dot_rect);
 
-    font_renderer->draw_text(pad_x + dot_r * 2 + 5, cur_y, title_font, "STOCKS", 255, 255, 255, 255);
-    cur_y += title_font_size + 6;
+    font_renderer->draw_text(pad_x + dot_r * 2 + px(5), cur_y, title_font, "STOCKS", 255, 255, 255, 255);
+    cur_y += title_font_size + px(6);
 
     // Column Labels
     font_renderer->draw_text(x_stock, cur_y, col_font, "STOCK",  140, 165, 190, 240);
@@ -503,13 +525,13 @@ void StockStreamer::render(SDL_Renderer* renderer, FontRenderer* font_renderer, 
     font_renderer->draw_text(x_chg,   cur_y, col_font, "CHANGE", 140, 165, 190, 240);
     font_renderer->draw_text(x_pct,   cur_y, col_font, "%",      140, 165, 190, 240);
     font_renderer->draw_text(x_ah,    cur_y, col_font, "AH %",   140, 165, 190, 240);
-    cur_y += col_hdr_size + 3;
+    cur_y += col_hdr_size + px(3);
 
     // Header divider line
     SDL_SetRenderDrawColor(renderer, 255, 255, 255, 45);
     SDL_FRect hdr_div = { (float)pad_x, (float)cur_y, (float)usable_w, 1.0f };
     SDL_RenderFillRect(renderer, &hdr_div);
-    cur_y += 2;
+    cur_y += px(2);
 
     // Copy quotes thread-safely
     std::vector<StockQuote> stocks_copy;
@@ -527,21 +549,25 @@ void StockStreamer::render(SDL_Renderer* renderer, FontRenderer* font_renderer, 
     }
 
     // 2. Render stock quotes (tightly packed with separator lines)
-    int row_h = (int)round(18.0 * screen_w / 1920.0);
-    int max_y_stocks = bounds.y + bounds.h - (int)round(55.0 * screen_w / 1920.0);
+    int row_h = px(18);
+    int max_y_stocks = bounds.y + bounds.h - px(55);
 
     for (size_t idx = 0; idx < stocks_copy.size(); ++idx) {
         const auto& st = stocks_copy[idx];
         if (cur_y + row_h > max_y_stocks) break;
 
         // Symbol
-        font_renderer->draw_text(x_stock, cur_y + 1, row_font, st.display_symbol, 240, 245, 255, 255);
+        font_renderer->draw_text(x_stock, cur_y + 1, row_font,
+                                 font_renderer->ellipsize(row_font, st.display_symbol, w_stock),
+                                 240, 245, 255, 255);
 
         // Price
-        font_renderer->draw_text(x_price, cur_y + 1, row_font, st.formatted_price, 255, 255, 255, 255);
+        font_renderer->draw_text(x_price, cur_y + 1, row_font,
+                                 font_renderer->ellipsize(row_font, st.formatted_price, w_price),
+                                 255, 255, 255, 255);
 
         // Change ($)
-        std::string chg_str = std::format("{:+.2f}", st.change);
+        std::string chg_str = font_renderer->ellipsize(row_font, std::format("{:+.2f}", st.change), w_chg);
         if (st.change >= 0) {
             font_renderer->draw_text(x_chg, cur_y + 1, row_font, chg_str, 0, 230, 118, 255);
         } else {
@@ -549,7 +575,7 @@ void StockStreamer::render(SDL_Renderer* renderer, FontRenderer* font_renderer, 
         }
 
         // %
-        std::string pct_str = std::format("{:+.2f}%", st.change_pct);
+        std::string pct_str = font_renderer->ellipsize(row_font, std::format("{:+.2f}%", st.change_pct), w_pct);
         if (st.change_pct >= 0) {
             font_renderer->draw_text(x_pct, cur_y + 1, row_font, pct_str, 0, 230, 118, 255);
         } else {
@@ -558,7 +584,7 @@ void StockStreamer::render(SDL_Renderer* renderer, FontRenderer* font_renderer, 
 
         // AH %
         if (st.has_aftermarket) {
-            std::string ah_str = std::format("{:+.2f}%", st.aftermarket_change_pct);
+            std::string ah_str = font_renderer->ellipsize(row_font, std::format("{:+.2f}%", st.aftermarket_change_pct), w_ah);
             font_renderer->draw_text(x_ah, cur_y + 1, row_font, ah_str, 255, 205, 100, 255);
         } else {
             font_renderer->draw_text(x_ah, cur_y + 1, row_font, "--", 130, 140, 155, 200);
@@ -573,42 +599,45 @@ void StockStreamer::render(SDL_Renderer* renderer, FontRenderer* font_renderer, 
         cur_y += 1;
     }
 
-    cur_y += 3;
+    cur_y += px(3);
 
     // 3. CRYPTO Section divider
     SDL_SetRenderDrawColor(renderer, 255, 255, 255, 30);
     SDL_FRect crypto_div = { (float)pad_x, (float)cur_y, (float)usable_w, 1.0f };
     SDL_RenderFillRect(renderer, &crypto_div);
-    cur_y += 5;
+    cur_y += px(5);
 
     // Crypto Header (Slate Grey box, matching stocks)
-    SDL_FRect c_dot = { (float)pad_x, (float)(cur_y + 2), (float)(dot_r * 2), (float)(dot_r * 2) };
+    SDL_FRect c_dot = { (float)pad_x, (float)(cur_y + px(2)), (float)(dot_r * 2), (float)(dot_r * 2) };
     SDL_SetRenderDrawColor(renderer, 140, 150, 165, 255);
     SDL_RenderFillRect(renderer, &c_dot);
 
-    font_renderer->draw_text(pad_x + dot_r * 2 + 5, cur_y, title_font, "CRYPTO", 255, 255, 255, 255);
-    cur_y += title_font_size + 5;
+    font_renderer->draw_text(pad_x + dot_r * 2 + px(5), cur_y, title_font, "CRYPTO", 255, 255, 255, 255);
+    cur_y += title_font_size + px(5);
 
     // 4. Bitcoin Row (single line, condensed to fit without overlap)
-    // Use a smaller font for BTC price to avoid overlap in the tight columns
-    int btc_font_size = (int)round(9.0 * screen_w / 1920.0);
+    int btc_font_size = px(9);
     const auto btc_font_owner = font_renderer->load_font(font_path, btc_font_size);
     FontHandle& btc_font = *btc_font_owner;
 
     const auto symbol = crypto_copy.display_symbol.empty() ? "—" : crypto_copy.display_symbol;
     font_renderer->draw_text(x_stock, cur_y + 1, row_font,
-                             font_renderer->ellipsize(row_font, symbol, x_price - x_stock - 2),
+                             font_renderer->ellipsize(row_font, symbol, w_stock),
                              255, 180, 50, 255);
 
     if (crypto_copy.last_updated_epoch == 0) {
         font_renderer->draw_text(x_price, cur_y + 1, btc_font, "Quote unavailable", 140, 165, 190, 240);
         return;
     }
-    font_renderer->draw_text(x_price, cur_y + 1, btc_font, crypto_copy.formatted_price,
+    font_renderer->draw_text(x_price, cur_y + 1, btc_font,
+                             font_renderer->ellipsize(btc_font, crypto_copy.formatted_price, w_price),
                              255, 255, 255, 255);
 
     // 24h Change ($)
-    double btc_chg_val = (crypto_copy.prev_close > 0) ? (crypto_copy.price - crypto_copy.prev_close) : (crypto_copy.price * crypto_copy.change_pct / 100.0);
+    const double denom = 100.0 + crypto_copy.change_pct;
+    double btc_chg_val = (crypto_copy.prev_close > 0)
+        ? (crypto_copy.price - crypto_copy.prev_close)
+        : (denom > 1e-6 ? (crypto_copy.price * crypto_copy.change_pct / denom) : 0.0);
     std::string btc_chg_str = std::format("{:+.0f}", btc_chg_val);
     if (btc_chg_val >= 0) {
         font_renderer->draw_text(x_chg, cur_y + 1, btc_font, btc_chg_str, 0, 230, 118, 255);

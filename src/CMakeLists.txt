@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(piTrove VERSION 18.4.12 LANGUAGES CXX)
+project(piTrove VERSION 18.4.13 LANGUAGES CXX)
 add_compile_definitions(VERSION="${PROJECT_VERSION}")
 
 option(ENABLE_ASAN "Enable AddressSanitizer for memory safety testing" OFF)

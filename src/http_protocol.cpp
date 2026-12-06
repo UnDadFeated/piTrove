@@ -96,10 +96,17 @@ bool controller_origin_allowed(const Request& request) {
     const auto matches_host = [&](std::string_view url) {
         const auto host = request.headers.find("host");
         if (host == request.headers.end() || host->second.empty()) return false;
-        if (url.starts_with("http://")) url.remove_prefix(7);
-        else if (url.starts_with("https://")) url.remove_prefix(8);
+        std::string_view default_port;
+        if (url.starts_with("http://")) { url.remove_prefix(7); default_port = ":80"; }
+        else if (url.starts_with("https://")) { url.remove_prefix(8); default_port = ":443"; }
         else return false;
-        return std::equal(url.begin(), url.end(), host->second.begin(), host->second.end(),
+        auto strip_default = [&](std::string_view authority) {
+            if (authority.ends_with(default_port)) authority.remove_suffix(default_port.size());
+            return authority;
+        };
+        const auto norm_url = strip_default(url);
+        const auto norm_host = strip_default(host->second);
+        return std::equal(norm_url.begin(), norm_url.end(), norm_host.begin(), norm_host.end(),
                           [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
     };
     const auto origin = request.headers.find("origin");
@@ -128,17 +135,24 @@ static int wait_fd(int fd, short events, Clock::time_point deadline) {
 Result receive(int fd, std::string& raw, Request& request, int timeout_ms, int header_timeout_ms) {
     auto deadline = Clock::now() + std::chrono::milliseconds(std::min(timeout_ms, header_timeout_ms));
     bool reading_body = false;
+    size_t required = 0;
     raw.clear(); raw.reserve(4096);
     while (true) {
-        size_t required;
-        Result result = parse(raw, request, required);
-        if (result != Result::incomplete) {
-            if (result == Result::complete) raw.resize(required); // one request per connection
-            return result;
-        }
-        if (required && !reading_body) {
-            reading_body = true;
-            deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+        if (reading_body) {
+            if (raw.size() >= required) {
+                raw.resize(required); // one request per connection
+                return Result::complete;
+            }
+        } else {
+            Result result = parse(raw, request, required);
+            if (result != Result::incomplete) {
+                if (result == Result::complete) raw.resize(required); // one request per connection
+                return result;
+            }
+            if (required) {
+                reading_body = true;
+                deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+            }
         }
         int ready = wait_fd(fd, POLLIN, deadline);
         if (ready == 0) return Result::timeout;
@@ -168,17 +182,24 @@ bool send_until(int fd, std::string_view bytes, Deadline deadline) {
     }
     return true;
 }
-std::string decode_form(std::string_view value) {
+static std::string decode_pct_impl(std::string_view value, bool plus_as_space) {
     std::string out;
+    out.reserve(value.size());
     for (size_t i = 0; i < value.size(); ++i) {
         if (value[i] == '%' && i + 2 < value.size()) {
             unsigned int c = 0;
             auto [end, ec] = std::from_chars(value.data() + i + 1, value.data() + i + 3, c, 16);
             if (ec == std::errc{} && end == value.data() + i + 3) { out += char(c); i += 2; continue; }
         }
-        out += value[i] == '+' ? ' ' : value[i];
+        out += (plus_as_space && value[i] == '+') ? ' ' : value[i];
     }
     return out;
+}
+std::string decode_form(std::string_view value) {
+    return decode_pct_impl(value, true);
+}
+std::string decode_percent(std::string_view value) {
+    return decode_pct_impl(value, false);
 }
 std::optional<std::string> query_param(std::string_view raw, std::string_view key) {
     Request request; size_t required;

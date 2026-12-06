@@ -91,11 +91,16 @@ void render_chores_panel(SDL_Renderer* renderer, FontRenderer* fonts, const std:
         show_done != state.show_done || show_clock != state.show_clock) {
         const auto now = time(nullptr);
         state.zone = timezone;
-        auto today = format_epoch_tz(now, timezone, "%Y-%m-%d");
+        std::string effective_tz = timezone;
+        auto today = format_epoch_tz(now, effective_tz, "%Y-%m-%d");
+        if (!chores::valid_date(today)) {
+            effective_tz = "UTC";
+            today = format_epoch_tz(now, effective_tz, "%Y-%m-%d");
+        }
         state.show_clock = show_clock;
         if (show_clock) {
-            state.date = format_epoch_tz(now, timezone, "%m/%d/%Y");
-            state.clock = format_epoch_tz(now, timezone, "%I:%M %p");
+            state.date = format_epoch_tz(now, effective_tz, "%m/%d/%Y");
+            state.clock = format_epoch_tz(now, effective_tz, "%I:%M %p");
             if (state.clock.starts_with('0')) state.clock.erase(0, 1);
         }
         state.ready = chores::g_store.ready();

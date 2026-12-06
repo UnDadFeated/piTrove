@@ -199,8 +199,13 @@ bool Renderer::init(int w, int h, bool fullscreen) {
     SDL_SetRenderDrawBlendMode(sdl_renderer, SDL_BLENDMODE_BLEND);
     if (!SDL_SetRenderVSync(sdl_renderer, 1))
         g_logger.debug("Renderer VSync is unavailable: {}", SDL_GetError());
+    std::string connector;
+    {
+        std::shared_lock lk(g_config_mtx);
+        connector = g_cfg.drm_connector;
+    }
     set_display_drm_fd(static_cast<int>(SDL_GetNumberProperty(SDL_GetWindowProperties(window),
-        SDL_PROP_WINDOW_KMSDRM_DRM_FD_NUMBER, -1)), g_cfg.drm_connector);
+        SDL_PROP_WINDOW_KMSDRM_DRM_FD_NUMBER, -1)), connector);
     g_logger.info("[TRACE] Renderer::init complete");
     return true;
 }
@@ -994,7 +999,7 @@ void Renderer::draw_color_matched_matte(const SDL_Rect& fit_rect,
     Uint8 r, Uint8 g, Uint8 b, float opacity, const SDL_Rect& bounds) {
     if (opacity <= 0.0f) return;
     SDL_SetRenderDrawBlendMode(sdl_renderer, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(sdl_renderer, r, g, b, static_cast<Uint8>(opacity * 255.0f));
+    SDL_SetRenderDrawColor(sdl_renderer, r, g, b, static_cast<Uint8>(std::clamp(opacity, 0.0f, 1.0f) * 255.0f));
     draw_matte_strips(sdl_renderer, fit_rect, bounds);
 }
 
@@ -1154,19 +1159,21 @@ void Renderer::draw_border(const SDL_Rect& fit_rect, const std::string& border_m
         }
 
         int bottom_bw = bw * 4;
-        if (iy2 + bottom_bw <= sh) {
+        const bool chin_drawn = (iy2 + bottom_bw <= sh);
+        if (chin_drawn) {
             SDL_FRect r = {(float)(ix1 - bw), (float)iy2, (float)(fit_rect.w + bw * 2), (float)bottom_bw};
             SDL_RenderFillRect(sdl_renderer, &r);
         }
 
-        if (caption_fonts && !filename.empty()) {
+        if (chin_drawn && caption_fonts && !filename.empty() && fit_rect.w > 4) {
             const auto font = caption_fonts->load_font(caption_font_path, std::clamp(bw * 2, 10, 24));
             if (!font || !font->font) return;
+            const std::string caption = caption_fonts->ellipsize(*font, filename, fit_rect.w - 4);
             int text_w = 0, text_h = 0;
-            caption_fonts->measure(*font, filename, text_w, text_h);
-            const int text_x = ix1 + (fit_rect.w - text_w) / 2;
+            caption_fonts->measure(*font, caption, text_w, text_h);
+            const int text_x = ix1 + std::max(0, (fit_rect.w - text_w) / 2);
             const int text_y = iy2 + (bottom_bw - text_h) / 2;
-            caption_fonts->draw_text(text_x, text_y, *font, filename, 0, 0, 0, 255);
+            caption_fonts->draw_text(text_x, text_y, *font, caption, 0, 0, 0, 255);
         }
     }
 }
@@ -1589,11 +1596,11 @@ void Renderer::render_splash(int phase, int progress, int total, int done, [[may
         {
             std::ifstream meminfo("/proc/meminfo");
             if (meminfo.is_open()) {
-                char mem_label[32];
-                long val;
-                while (meminfo >> mem_label >> val) {
-                    if (std::strcmp(mem_label, "MemAvailable:") == 0) {
-                        cached_mem_mb = val / 1024;
+                std::string line;
+                long val = 0;
+                while (std::getline(meminfo, line)) {
+                    if (std::sscanf(line.c_str(), "MemAvailable: %ld kB", &val) == 1) {
+                        cached_mem_mb = static_cast<int>(val / 1024);
                         break;
                     }
                 }
@@ -1777,7 +1784,7 @@ void Renderer::render_splash(int phase, int progress, int total, int done, [[may
                 SDL_RenderFillRect(sdl_renderer, &chunk_rect);
             }
 
-            std::string pct_buf = std::format("[{:>3d}%", (int)(pct * 100));
+            std::string pct_buf = std::format("[{:>3d}%]", (int)(pct * 100));
             draw_splash_text(pct_buf, text_x + bar_w + 15, bar_y, 16, theme_color);
 
             if (!current_cache_file.empty()) {

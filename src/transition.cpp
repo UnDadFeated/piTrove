@@ -1,4 +1,5 @@
 #include "transition.h"
+#include "infopanel_render.h"
 #include "renderer.h"
 #include "util.h"
 #include "config.h"
@@ -65,7 +66,7 @@ void TransitionEngine::start(TransitionEffect effect, float duration, int direct
 void TransitionEngine::update(float delta_time) {
     if (!active) return;
     
-    elapsed += delta_time;
+    elapsed += std::max(0.0f, delta_time);
     config.progress = std::min(1.0f, elapsed / config.duration);
     
     if (config.progress >= 1.0f) {
@@ -83,10 +84,16 @@ void TransitionEngine::render(SDL_Texture* prev_tex, SDL_Texture* next_tex, int 
             render_fade(prev_tex, next_tex, screen_w, screen_h);
             break;
         case TransitionEffect::WipeLeft:
+            render_wipe(prev_tex, next_tex, config.direction ? config.direction : 0, screen_w, screen_h);
+            break;
         case TransitionEffect::WipeRight:
+            render_wipe(prev_tex, next_tex, 1, screen_w, screen_h);
+            break;
         case TransitionEffect::WipeUp:
+            render_wipe(prev_tex, next_tex, 2, screen_w, screen_h);
+            break;
         case TransitionEffect::WipeDown:
-            render_wipe(prev_tex, next_tex, config.direction, screen_w, screen_h);
+            render_wipe(prev_tex, next_tex, 3, screen_w, screen_h);
             break;
         case TransitionEffect::KenBurns:
             render_ken_burns(prev_tex, next_tex, screen_w, screen_h, config.ken_burns_zoom);
@@ -151,10 +158,13 @@ void TransitionEngine::render_wipe(SDL_Texture* prev_tex, SDL_Texture* next_tex,
             break;
     }
     
-    SDL_SetRenderClipRect(sdl, &clip_rect);
-    SDL_FRect next_dst_f = {(float)next_dst.x, (float)next_dst.y, (float)next_dst.w, (float)next_dst.h};
-    SDL_RenderTexture(sdl, next_tex, nullptr, &next_dst_f);
-    SDL_SetRenderClipRect(sdl, nullptr);
+    {
+        const InfopanelClip wipe_clip(sdl, clip_rect);
+        if (wipe_clip) {
+            SDL_FRect next_dst_f = {(float)next_dst.x, (float)next_dst.y, (float)next_dst.w, (float)next_dst.h};
+            SDL_RenderTexture(sdl, next_tex, nullptr, &next_dst_f);
+        }
+    }
 }
 
 void TransitionEngine::render_ken_burns(SDL_Texture* prev_tex, SDL_Texture* next_tex, int screen_w, int screen_h, float zoom) {
@@ -186,7 +196,7 @@ void TransitionEngine::render_pixelate(SDL_Texture* prev_tex, SDL_Texture* next_
     if (!renderer) return;
 
     SDL_Renderer* sdl = renderer->sdl_renderer;
-    float p = config.progress;
+    float p = std::clamp(config.progress, 0.0f, 1.0f);
 
     SDL_Rect prev_dst = {0, 0, screen_w, screen_h};
     SDL_Rect next_dst = {0, 0, screen_w, screen_h};
@@ -195,8 +205,9 @@ void TransitionEngine::render_pixelate(SDL_Texture* prev_tex, SDL_Texture* next_
     SDL_FRect prev_dst_f = {(float)prev_dst.x, (float)prev_dst.y, (float)prev_dst.w, (float)prev_dst.h};
     SDL_RenderTexture(sdl, prev_tex, nullptr, &prev_dst_f);
 
-    // Pixelate overlay: draw prev texture again in large blocks for blocky effect
-    int block = std::max(4, (int)(64.0f * p));
+    // Pixelate overlay: keep block size bounded so quad count stays V3D-friendly
+    const int min_block = std::max(16, screen_w / 96);
+    int block = std::max(min_block, (int)(64.0f * p));
     SDL_SetRenderDrawBlendMode(sdl, SDL_BLENDMODE_BLEND);
     float block_alpha = 0.6f * p;
     SDL_SetRenderDrawColor(sdl, 0, 0, 0, (Uint8)(block_alpha * 255.0f));
@@ -213,6 +224,7 @@ void TransitionEngine::render_pixelate(SDL_Texture* prev_tex, SDL_Texture* next_
     }
 
     // Crossfade next
+    SDL_SetTextureBlendMode(next_tex, SDL_BLENDMODE_BLEND);
     SDL_SetTextureAlphaMod(next_tex, (Uint8)(255.0f * p));
     SDL_FRect next_dst_f = {(float)next_dst.x, (float)next_dst.y, (float)next_dst.w, (float)next_dst.h};
     SDL_RenderTexture(sdl, next_tex, nullptr, &next_dst_f);
@@ -225,7 +237,7 @@ void TransitionEngine::render_dissolve(SDL_Texture* prev_tex, SDL_Texture* next_
     if (!renderer) return;
 
     SDL_Renderer* sdl = renderer->sdl_renderer;
-    float p = config.progress;
+    float p = std::clamp(config.progress, 0.0f, 1.0f);
 
     SDL_Rect prev_dst = {0, 0, screen_w, screen_h};
     SDL_Rect next_dst = {0, 0, screen_w, screen_h};
@@ -258,6 +270,7 @@ void TransitionEngine::render_dissolve(SDL_Texture* prev_tex, SDL_Texture* next_
     }
 
     // Crossfade next
+    SDL_SetTextureBlendMode(next_tex, SDL_BLENDMODE_BLEND);
     SDL_SetTextureAlphaMod(next_tex, (Uint8)(255.0f * p));
     SDL_FRect next_dst_f = {(float)next_dst.x, (float)next_dst.y, (float)next_dst.w, (float)next_dst.h};
     SDL_RenderTexture(sdl, next_tex, nullptr, &next_dst_f);

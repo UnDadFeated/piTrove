@@ -60,7 +60,7 @@ previous_image=
 previous_image_name=
 
 managed=false
-if systemctl is-active --quiet "$UNIT" 2>/dev/null; then managed=true; fi
+if systemctl is-active --quiet "$UNIT" 2>/dev/null || systemctl is-enabled --quiet "$UNIT" 2>/dev/null; then managed=true; fi
 if [[ "$managed" == true && "$(id -u)" -ne 0 ]] && ! sudo -n systemctl show -p ActiveState "$UNIT" >/dev/null 2>&1; then
   echo "Error: $UNIT is managed by systemd, but passwordless sudo (sudo -n systemctl) is unavailable." >&2
   echo "Configure a scoped sudoers rule for $UNIT or run the update with elevated privileges." >&2
@@ -100,7 +100,7 @@ wait_for_health() {
   for _ in {1..24}; do
     state="$(docker inspect --format='{{.Image}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CONTAINER" 2>/dev/null || true)"
     if [[ "$state" == "$expected healthy" ]]; then return 0; fi
-    if [[ "$state" == *' unhealthy' ]]; then return 1; fi
+    if [[ "$state" == "$expected unhealthy" ]]; then return 1; fi
     sleep 5
   done
   return 1
@@ -159,8 +159,15 @@ env BUILDKIT_PROGRESS=plain docker compose build "$SERVICE"
 new_image="$(docker image inspect --format='{{.Id}}' "$new_image_name")"
 
 media_dir="$(docker inspect --format='{{range .Mounts}}{{if eq .Destination "/app/media"}}{{.Source}}{{end}}{{end}}' "$CONTAINER" 2>/dev/null || true)"
-if [[ "$media_dir" == /mnt/nas ]]; then mountpoint -q "$media_dir"; fi
-if [[ -n "$media_dir" ]]; then timeout -k 2 8 ls -U -- "$media_dir" >/dev/null; fi
+if [[ -z "$media_dir" && -f .env ]]; then
+  media_dir="$(awk -F= '$1=="MEDIA_DIR"{print substr($0, index($0,"=")+1); exit}' .env | tr -d "\"'" || true)"
+fi
+if [[ -n "$media_dir" ]]; then
+  if [[ "$media_dir" == /mnt/nas ]] || { command -v findmnt >/dev/null 2>&1 && findmnt --fstab --target "$media_dir" >/dev/null 2>&1; }; then
+    mountpoint -q "$media_dir"
+  fi
+  timeout -k 2 8 ls -U -- "$media_dir" >/dev/null
+fi
 
 service_touched=true
 stop_service
@@ -175,6 +182,11 @@ fi
 start_service
 wait_for_health "$new_image"
 trap - EXIT
+# Prune old config backups, keeping the 5 newest snapshots.
+mapfile -t old_backups < <(find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -name 'config-*' -printf '%T@ %p\n' 2>/dev/null | sort -rn | tail -n +6 | cut -d' ' -f2-)
+for old_dir in "${old_backups[@]}"; do
+  [[ -n "$old_dir" ]] && rm -rf -- "$old_dir" || true
+done
 # Reclaim old BuildKit cache beyond 4 GB and dangling untagged images (preserving pitrove:rollback).
 docker builder prune --keep-storage=4gb -f >/dev/null 2>&1 || true
 docker image prune -f >/dev/null 2>&1 || true

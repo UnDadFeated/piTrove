@@ -190,7 +190,7 @@ bool decode_jpeg_libjpeg(std::span<const uint8_t> data, RawImage& result, int ma
     jpeg_start_decompress(&jpeg);
     while (jpeg.output_scanline < jpeg.output_height) {
         JSAMPROW row = decoder->pixels + static_cast<size_t>(jpeg.output_scanline) * stride;
-        jpeg_read_scanlines(&jpeg, &row, 1);
+        if (jpeg_read_scanlines(&jpeg, &row, 1) != 1) return false;
         if (is_cmyk) {
             for (int x = 0; x < out_w; ++x) {
                 const uint8_t c = row[x * 4 + 0];
@@ -353,9 +353,9 @@ bool is_tiff(std::span<const uint8_t> data) {
 }
 
 bool is_heif(std::span<const uint8_t> data) {
-    return data.size() >= 12 && std::memcmp(data.data() + 4, "ftyp", 4) == 0 &&
-           heif_check_filetype(data.data(), static_cast<int>(std::min<size_t>(data.size(), 4096))) ==
-               heif_filetype_yes_supported;
+    if (data.size() < 12 || std::memcmp(data.data() + 4, "ftyp", 4) != 0) return false;
+    const auto ft = heif_check_filetype(data.data(), static_cast<int>(std::min<size_t>(data.size(), 4096)));
+    return ft == heif_filetype_yes_supported || ft == heif_filetype_maybe;
 }
 
 struct TiffReader {
@@ -699,7 +699,13 @@ RawImage ImageLoader::decode_rgba(std::span<const uint8_t> buffer, int max_dim) 
 
 namespace {
 
-std::vector<uint8_t> read_image_file(const std::string& path, std::stop_token stop) {
+int64_t steady_ms_now() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::vector<uint8_t> read_image_file(const std::string& path, std::stop_token stop,
+                                     std::atomic<int64_t>* last_progress_ms) {
     if (stop.stop_requested()) { errno = ECANCELED; return {}; }
     std::vector<uint8_t> buffer;
     const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -707,6 +713,7 @@ std::vector<uint8_t> read_image_file(const std::string& path, std::stop_token st
     if (fd < 0) {
         return buffer;
     }
+    if (last_progress_ms) last_progress_ms->store(steady_ms_now(), std::memory_order_relaxed);
     struct stat st{};
     const int stat_result = ::fstat(fd, &st);
     if (stat_result != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
@@ -735,7 +742,7 @@ std::vector<uint8_t> read_image_file(const std::string& path, std::stop_token st
         return {};
     }
     size_t offset = 0;
-    constexpr size_t chunk_size = 1024 * 1024;
+    constexpr size_t chunk_size = 256 * 1024;
     while (offset < total && !stop.stop_requested()) {
         const ssize_t n = ::read(fd, buffer.data() + offset, std::min(total - offset, chunk_size));
         if (n < 0) {
@@ -753,6 +760,7 @@ std::vector<uint8_t> read_image_file(const std::string& path, std::stop_token st
             return buffer;
         }
         offset += static_cast<size_t>(n);
+        if (last_progress_ms) last_progress_ms->store(steady_ms_now(), std::memory_order_relaxed);
     }
     ::close(fd);
     if (stop.stop_requested()) { errno = ECANCELED; return {}; }
@@ -763,6 +771,7 @@ struct ImageRead {
     std::mutex mutex;
     std::condition_variable_any ready;
     std::stop_source cancel;
+    std::atomic<int64_t> last_progress_ms{steady_ms_now()};
     std::vector<uint8_t> buffer;
     int error = 0;
     bool finished = false;
@@ -789,7 +798,7 @@ std::vector<uint8_t> ImageLoader::read_file_to_buffer(const std::string& path, s
         task = std::make_shared<ImageRead>();
         std::thread([task, path] {
             errno = 0;
-            auto buffer = read_image_file(path, task->cancel.get_token());
+            auto buffer = read_image_file(path, task->cancel.get_token(), &task->last_progress_ms);
             const int error = buffer.empty() ? errno : 0;
             {
                 std::lock_guard lock(task->mutex);
@@ -810,9 +819,23 @@ std::vector<uint8_t> ImageLoader::read_file_to_buffer(const std::string& path, s
         return {};
     }
 
+    // Stall-based timeout (8s without read progress, 30s total cap) prevents false E101
+    // timeouts on valid multi-MB NAS images during Wi-Fi jitter or HDD spin-up.
+    const int64_t start_ms = steady_ms_now();
+    constexpr int64_t stall_timeout_ms = 8000;
+    constexpr int64_t total_timeout_ms = 30000;
     std::unique_lock lock(task->mutex);
-    const bool finished = task->ready.wait_for(lock, stop, std::chrono::seconds(5),
-                                               [&] { return task->finished; });
+    bool finished = false;
+    while (!stop.stop_requested()) {
+        finished = task->ready.wait_for(lock, stop, std::chrono::seconds(1),
+                                        [&] { return task->finished; });
+        if (finished) break;
+        const int64_t now_ms = steady_ms_now();
+        if (now_ms - task->last_progress_ms.load(std::memory_order_relaxed) >= stall_timeout_ms ||
+            now_ms - start_ms >= total_timeout_ms) {
+            break;
+        }
+    }
     if (!finished || stop.stop_requested()) {
         task->cancel.request_stop();
         errno = stop.stop_requested() ? ECANCELED : ETIMEDOUT;
@@ -879,7 +902,7 @@ static void compute_edge_data(const RawImage& raw,
     std::vector<uint8_t>& edge_top_rgb, std::vector<uint8_t>& edge_bot_rgb,
     std::vector<uint8_t>& edge_lft_rgb, std::vector<uint8_t>& edge_rgt_rgb)
 {
-    if (!raw.valid || raw.width <= 0 || raw.height <= 0) return;
+    if (!raw.valid || !raw.pixels || raw.width <= 0 || raw.height <= 0) return;
     int w = raw.width, h = raw.height;
     const uint8_t* px = raw.pixels;
     int stride = w * 4;
@@ -1043,9 +1066,8 @@ PreparedImage ImageLoader::prepare(std::span<const uint8_t> buffer, std::stop_to
 std::shared_ptr<ImageData> ImageLoader::make_surface(PreparedImage image, const std::string& path) {
     auto data = std::make_shared<ImageData>(std::move(image.data));
     data->filename = std::filesystem::path(path).filename().string();
-    if (!image.raw.valid) return data;
+    if (!image.raw.valid || !image.raw.pixels || data->width <= 0 || data->height <= 0) return data;
     const size_t stride = static_cast<size_t>(data->width) * 4;
-    const DecodeReservation reservation(stride * data->height, {});
     data->surface = SDL_CreateSurface(data->width, data->height, SDL_PIXELFORMAT_RGBA32);
     if (!data->surface) return data;
     auto* dst = static_cast<uint8_t*>(data->surface->pixels);
@@ -1083,7 +1105,7 @@ void ImageLoader::load_texture(ImageData* data, SDL_Renderer* renderer) {
     if (!data || !data->surface || !renderer || data->texture || data->width <= 0 || data->height <= 0) return;
 
     int max_dim = 1920;
-    { std::shared_lock lk(g_config_mtx); max_dim = g_cfg.max_texture_dim; }
+    { std::shared_lock lk(g_config_mtx); max_dim = std::max(1, g_cfg.max_texture_dim); }
     if (data->width > max_dim || data->height > max_dim) {
         float scale = (float)max_dim / (float)std::max(data->width, data->height);
         int nw = std::max(1, (int)(data->width * scale));
@@ -1108,6 +1130,7 @@ void ImageLoader::load_texture(ImageData* data, SDL_Renderer* renderer) {
 
     data->texture = SDL_CreateTextureFromSurface(renderer, data->surface);
     if (!data->texture) {
+        data->valid = false;
         g_logger.error("Failed to create texture from surface: {}", SDL_GetError());
     } else {
         SDL_SetTextureScaleMode(data->texture, SDL_SCALEMODE_LINEAR);
@@ -1148,22 +1171,37 @@ void ImageLoader::load_texture(ImageData* data, SDL_Renderer* renderer) {
 
 
 
+static std::vector<uint8_t> read_exif_prefix_safe(const char* path) {
+    if (!path || !*path) return {};
+    const int fd = ::open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return {};
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        ::close(fd);
+        return {};
+    }
+    const size_t cap = std::min<size_t>(static_cast<size_t>(st.st_size), 256 * 1024);
+    std::vector<uint8_t> buf(cap);
+    size_t got = 0;
+    while (got < cap) {
+        const ssize_t n = ::read(fd, buf.data() + got, cap - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return {};
+        }
+        if (n == 0) break;
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    buf.resize(got);
+    return buf;
+}
+
 bool ImageLoader::has_camera_exif(const char* path) {
-    ExifData* ed = exif_data_new_from_file(path);
-    [[unlikely]]
-    if (!ed) return false;
-
-    // Optical EXIF tags — only real cameras have these, screenshots never do
-    ExifEntry* exposure = exif_content_get_entry(ed->ifd[EXIF_IFD_EXIF], EXIF_TAG_EXPOSURE_TIME);
-    ExifEntry* fnumber = exif_content_get_entry(ed->ifd[EXIF_IFD_EXIF], EXIF_TAG_FNUMBER);
-    ExifEntry* iso = exif_content_get_entry(ed->ifd[EXIF_IFD_EXIF], EXIF_TAG_ISO_SPEED_RATINGS);
-    ExifEntry* focal = exif_content_get_entry(ed->ifd[EXIF_IFD_EXIF], EXIF_TAG_FOCAL_LENGTH);
-    ExifEntry* datetime = exif_content_get_entry(ed->ifd[EXIF_IFD_EXIF], EXIF_TAG_DATE_TIME_ORIGINAL);
-
-    // Require at least 2 optical tags. Phone screenshots have Make+Model but no optical data.
-    int count = (exposure ? 1 : 0) + (fnumber ? 1 : 0) + (iso ? 1 : 0) + (focal ? 1 : 0) + (datetime ? 1 : 0);
-    exif_data_unref(ed);
-    return count >= 2;
+    const auto prefix = read_exif_prefix_safe(path);
+    if (prefix.empty()) return false;
+    return read_metadata_from_memory(prefix).is_camera;
 }
 
 SDL_Surface* ImageLoader::apply_exif_rotation(SDL_Surface* surface, int exif) {
@@ -1295,56 +1333,10 @@ SDL_Surface* ImageLoader::apply_exif_rotation(SDL_Surface* surface, int exif) {
 }
 
 int64_t ImageLoader::get_creation_time(std::string_view path) {
-    ExifData* ed = exif_data_new_from_file(std::string(path).c_str());
-    [[unlikely]]
-    if (!ed) return 0;
-
-    ExifEntry* datetime = exif_content_get_entry(ed->ifd[EXIF_IFD_EXIF], EXIF_TAG_DATE_TIME_ORIGINAL);
-    if (!datetime) {
-        datetime = exif_content_get_entry(ed->ifd[EXIF_IFD_0], EXIF_TAG_DATE_TIME);
-    }
-    if (!datetime) {
-        datetime = exif_content_get_entry(ed->ifd[EXIF_IFD_EXIF], EXIF_TAG_DATE_TIME_DIGITIZED);
-    }
-
-    int64_t result = 0;
-    if (datetime && datetime->data && datetime->size >= 19) {
-        std::string_view date_sv(reinterpret_cast<const char*>(datetime->data), 19);
-        if (date_sv.length() >= 19 && date_sv[4] == ':' && date_sv[7] == ':' && date_sv[10] == ' ' && date_sv[13] == ':' && date_sv[16] == ':') {
-            auto parse_int = [](std::string_view s) -> int {
-                int val = 0;
-                for (char c : s) {
-                    if (c < '0' || c > '9') return -1;
-                    val = val * 10 + (c - '0');
-                }
-                return val;
-            };
-
-            int year  = parse_int(date_sv.substr(0, 4));
-            int month = parse_int(date_sv.substr(5, 2));
-            int day   = parse_int(date_sv.substr(8, 2));
-            int hour  = parse_int(date_sv.substr(11, 2));
-            int min   = parse_int(date_sv.substr(14, 2));
-            int sec   = parse_int(date_sv.substr(17, 2));
-
-            if (year >= 1900 && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-                struct tm tm_dest = {};
-                tm_dest.tm_year = year - 1900;
-                tm_dest.tm_mon = month - 1;
-                tm_dest.tm_mday = day;
-                tm_dest.tm_hour = hour;
-                tm_dest.tm_min = min;
-                tm_dest.tm_sec = sec;
-                tm_dest.tm_isdst = -1;
-                time_t t = mktime(&tm_dest);
-                if (t != -1) {
-                    result = static_cast<int64_t>(t);
-                }
-            }
-        }
-    }
-    exif_data_unref(ed);
-    return result;
+    const std::string p(path);
+    const auto prefix = read_exif_prefix_safe(p.c_str());
+    if (prefix.empty()) return 0;
+    return read_metadata_from_memory(prefix).creation_time;
 }
 
 ImageMetadata ImageLoader::read_metadata_from_memory(std::span<const uint8_t> buffer) {
@@ -1365,16 +1357,14 @@ ImageMetadata ImageLoader::read_metadata_from_memory(std::span<const uint8_t> bu
         if (val >= 1 && val <= 8) meta.rotation = val;
     }
 
-    // 2. Camera verification (optical hardware & lens tags)
-    ExifEntry* make = exif_content_get_entry(ed->ifd[EXIF_IFD_0], EXIF_TAG_MAKE);
-    ExifEntry* model = exif_content_get_entry(ed->ifd[EXIF_IFD_0], EXIF_TAG_MODEL);
+    // 2. Camera verification (optical hardware & capture tags — excludes Make+Model present on phone screenshots)
     ExifEntry* exposure = exif_content_get_entry(ed->ifd[EXIF_IFD_EXIF], EXIF_TAG_EXPOSURE_TIME);
     ExifEntry* fnumber = exif_content_get_entry(ed->ifd[EXIF_IFD_EXIF], EXIF_TAG_FNUMBER);
     ExifEntry* iso = exif_content_get_entry(ed->ifd[EXIF_IFD_EXIF], EXIF_TAG_ISO_SPEED_RATINGS);
     ExifEntry* focal = exif_content_get_entry(ed->ifd[EXIF_IFD_EXIF], EXIF_TAG_FOCAL_LENGTH);
     ExifEntry* datetime = exif_content_get_entry(ed->ifd[EXIF_IFD_EXIF], EXIF_TAG_DATE_TIME_ORIGINAL);
 
-    int count = (make ? 1 : 0) + (model ? 1 : 0) + (exposure ? 1 : 0) + (fnumber ? 1 : 0) + (iso ? 1 : 0) + (focal ? 1 : 0) + (datetime ? 1 : 0);
+    int count = (exposure ? 1 : 0) + (fnumber ? 1 : 0) + (iso ? 1 : 0) + (focal ? 1 : 0) + (datetime ? 1 : 0);
     meta.is_camera = (count >= 2);
 
     // 3. Creation / Capture time
@@ -1405,13 +1395,14 @@ ImageMetadata ImageLoader::read_metadata_from_memory(std::span<const uint8_t> bu
             int sec   = parse_int(date_sv.substr(17, 2));
 
             if (year >= 1900 && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+                const bool valid_tod = (hour >= 0 && hour <= 23 && min >= 0 && min <= 59 && sec >= 0 && sec <= 60);
                 struct tm tm_dest = {};
                 tm_dest.tm_year = year - 1900;
                 tm_dest.tm_mon = month - 1;
                 tm_dest.tm_mday = day;
-                tm_dest.tm_hour = hour;
-                tm_dest.tm_min = min;
-                tm_dest.tm_sec = sec;
+                tm_dest.tm_hour = valid_tod ? hour : 0;
+                tm_dest.tm_min = valid_tod ? min : 0;
+                tm_dest.tm_sec = valid_tod ? sec : 0;
                 tm_dest.tm_isdst = -1;
                 time_t t = mktime(&tm_dest);
                 if (t != -1) {
@@ -1428,12 +1419,13 @@ ImageMetadata ImageLoader::read_metadata_from_memory(std::span<const uint8_t> bu
         ExifEntry* lon_entry = exif_content_get_entry(ed->ifd[EXIF_IFD_GPS], static_cast<ExifTag>(EXIF_TAG_GPS_LONGITUDE));
         ExifEntry* lon_ref = exif_content_get_entry(ed->ifd[EXIF_IFD_GPS], static_cast<ExifTag>(EXIF_TAG_GPS_LONGITUDE_REF));
 
+        const unsigned int rat_size = exif_format_get_size(EXIF_FORMAT_RATIONAL);
         if (lat_entry && lon_entry && lat_entry->data && lon_entry->data &&
             lat_entry->format == EXIF_FORMAT_RATIONAL && lon_entry->format == EXIF_FORMAT_RATIONAL &&
-            lat_entry->components == 3 && lon_entry->components == 3) {
+            lat_entry->components == 3 && lon_entry->components == 3 &&
+            lat_entry->size >= rat_size * 3 && lon_entry->size >= rat_size * 3) {
             
             ExifByteOrder bo = exif_data_get_byte_order(ed);
-            unsigned int rat_size = exif_format_get_size(EXIF_FORMAT_RATIONAL);
 
             auto parse_coord = [&](ExifEntry* entry) -> double {
                 ExifRational r0 = exif_get_rational(entry->data, bo);

@@ -10,17 +10,62 @@ SECTION = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:[#;].*)?$")
 SETTING = re.compile(r"^\s*([a-zA-Z0-9_]+)\s*=")
 
 
-def split_sections(text):
+def _array_bracket_delta(text):
+    delta = 0
+    in_quote = None
+    escaped = False
+    for ch in text:
+        if in_quote:
+            if in_quote == '"' and not escaped and ch == '\\':
+                escaped = True
+                continue
+            if not escaped and ch == in_quote:
+                in_quote = None
+            escaped = False
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch in ('#', ';'):
+            break
+        elif ch == '[':
+            delta += 1
+        elif ch == ']':
+            delta -= 1
+    return delta
+
+
+def _span_end(lines, start_index):
+    value_part = lines[start_index].split("=", 1)[1]
+    depth = _array_bracket_delta(value_part)
+    end = start_index
+    while depth > 0 and end + 1 < len(lines):
+        end += 1
+        depth += _array_bracket_delta(lines[end])
+    return end
+
+
+def split_sections(text, allow_repeated=False):
     sections = {"": []}
     current = ""
+    in_array_depth = 0
     for line in text.splitlines(keepends=True):
+        norm = line if line.endswith("\n") else line + "\n"
+        if in_array_depth > 0:
+            sections[current].append(norm)
+            in_array_depth = max(0, in_array_depth + _array_bracket_delta(line))
+            continue
         header = SECTION.match(line)
         if header:
             current = header[1].strip()
             if current in sections:
-                raise ValueError(f"Repeated config section [{current}]")
-            sections[current] = []
-        sections[current].append(line if line.endswith("\n") else line + "\n")
+                if not allow_repeated:
+                    raise ValueError(f"Repeated config section [{current}]")
+                continue
+            sections[current] = [norm]
+            continue
+        if SETTING.match(line):
+            in_array_depth = max(0, _array_bracket_delta(line.split("=", 1)[1]))
+        sections[current].append(norm)
     return sections
 
 
@@ -49,7 +94,7 @@ def merge_configs(template_path, user_path, output_path, overrides=None):
         template = split_sections(Path(template_path).read_text(encoding="utf-8"))
         source = Path(user_path)
         original = source.stat() if source.exists() else None
-        user = split_sections(source.read_text(encoding="utf-8")) if original else {}
+        user = split_sections(source.read_text(encoding="utf-8"), allow_repeated=True) if original else {}
         overrides = overrides or {}
 
         # Legacy files wrote these settings under [slideshow].
@@ -75,14 +120,20 @@ def merge_configs(template_path, user_path, output_path, overrides=None):
             else:
                 lines = user[section]
             found = set()
-            for index, line in enumerate(lines):
+            index = 0
+            while index < len(lines):
+                line = lines[index]
                 if match := SETTING.match(line):
+                    end = _span_end(lines, index)
                     key = match[1]
                     found.add(key)
                     if key in values:
-                        lines[index] = f"{key} = {values[key]}\n"
+                        lines[index:end + 1] = [f"{key} = {values[key]}\n"]
                     elif is_new_section and section == "brightness" and key in legacy_brightness:
-                        lines[index] = f"{key} = {legacy_brightness[key]}\n"
+                        lines[index:end + 1] = [f"{key} = {legacy_brightness[key]}\n"]
+                    else:
+                        index = end
+                index += 1
             if not is_new_section:
                 for line in defaults:
                     match = SETTING.match(line)
@@ -104,12 +155,18 @@ def merge_configs(template_path, user_path, output_path, overrides=None):
                 continue
             lines = user.setdefault(section, [f"[{section}]\n"] if section else [])
             found = set()
-            for index, line in enumerate(lines):
+            index = 0
+            while index < len(lines):
+                line = lines[index]
                 if match := SETTING.match(line):
+                    end = _span_end(lines, index)
                     key = match[1]
                     found.add(key)
                     if key in values:
-                        lines[index] = f"{key} = {values[key]}\n"
+                        lines[index:end + 1] = [f"{key} = {values[key]}\n"]
+                    else:
+                        index = end
+                index += 1
             for key, value in values.items():
                 if key not in found:
                     _insert_before_trailing_blanks(lines, f"{key} = {value}\n")

@@ -27,9 +27,7 @@ inline InfopanelLayout make_infopanel_layout(int width, int height, const Infopa
     l.show_news=o.enabled && o.news; l.show_chores=o.enabled && o.left;
     const bool right_on=l.show_calendar || l.show_stocks;
     l.show_news = l.show_news && bottom - top >= 2;
-    const int preferred_news_bottom =
-        (o.matting ? height - int(std::round(sx(o.matting_size) * 0.8)) + sx(45) : height) + oy;
-    const int news_bottom = l.show_news ? std::clamp(preferred_news_bottom, top + 2, bottom) : bottom;
+    const int news_bottom = bottom;
     const int news_h = l.show_news ? std::clamp(sx(36), 1, news_bottom - top - 1) : 0;
     const int content_bottom=l.show_news ? std::max(top+1,news_bottom-news_h) : bottom;
     // Both visible rails are 275px inside the physical matte (335px without it).
