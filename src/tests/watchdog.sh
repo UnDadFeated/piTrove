@@ -74,4 +74,25 @@ done
 exec_status=3
 container_bind_is_stale
 
-echo "watchdog debounce, cooldown, targeted recovery, and stale-bind checks passed"
+# Quoted values in wdog.conf must be cleanly unquoted (regression: bash =~ literal quotes).
+tmp_wdog=$(mktemp)
+trap 'rm -f "$tmp_wdog"' EXIT
+cat > "$tmp_wdog" <<'CONF'
+# comment
+GATEWAY="192.168.4.1"
+INTERFACE='wlan0'
+CIFS_MOUNT="/mnt/nas"
+MEDIA_IS_MOUNT="true"
+DOCKER_CONTAINER="piTrove"
+CIFS_REMOUNT_COOLDOWN=60
+CONF
+load_wdog_conf "$tmp_wdog"
+[[ "$GATEWAY" == "192.168.4.1" ]]
+[[ "$INTERFACE" == "wlan0" ]]
+[[ "$CIFS_MOUNT" == "/mnt/nas" ]]
+[[ "$MEDIA_IS_MOUNT" == "true" ]]
+[[ "$DOCKER_CONTAINER" == "piTrove" ]]
+[[ "$CIFS_REMOUNT_COOLDOWN" == "60" ]]
+is_network_mount
+
+echo "watchdog debounce, cooldown, targeted recovery, config parsing, and stale-bind checks passed"

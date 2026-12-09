@@ -1,3 +1,9 @@
+### Release v18.4.14
+- **Fix stuck E532 red error box & transient NAS video errors:** Treat per-item video errors (`E527`–`E535`) as media errors in the error overlay console and clear them whenever the next healthy photo or video displays, preventing a single failed video from leaving a permanent red error banner on screen.
+- **Background video pre-warm & storage I/O handling:** Prevent background video pre-warm failures from raising active display errors, skip video pre-warming during Offline Recovery Mode, log FFmpeg `av_strerror` details, refresh the 30s I/O timeout before stream probing, classify storage/NAS timeouts as transient `E101` instead of `E532`, stop demux retries immediately on I/O timeout, and raise `ImageLoader::read_file_to_buffer` stall timeout from 8s to 15s for slow/spinning-up NAS drives.
+- **Subsystem error cleanup on disable:** Clear `E536` in `GoogleCalendar::stop()` and `E701` in `mqtt_stop()`.
+- **Fix watchdog `wdog.conf` quote parsing regression:** Fix `load_wdog_conf()` in `pitrove-watchdog.sh` so double- and single-quoted values (`GATEWAY`, `CIFS_MOUNT`, `MEDIA_IS_MOUNT`, `DOCKER_CONTAINER`) are properly stripped instead of breaking host mount/container checks.
+
 ### Release v18.4.13
 
 - Fix looping single-article local news ticker: geocode 5-digit US ZIP / ZIP+4 queries via Zippopotam.us (cached per ZIP, over verified HTTPS) and fetch authentic regional headlines from Google News `/rss/headlines/section/geo/<location>`, falling back to RSS search only on HTTP 200 with zero items (never on 429/errors), with RFC 822 timezone parsing, headline deduplication, gzip/deflate decoding, resolved city label (`LOCAL <City>`), and crisp bottom-edge ticker anchoring.

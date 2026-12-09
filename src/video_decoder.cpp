@@ -384,6 +384,7 @@ bool VideoDecoder::start_impl(const std::string& path, int target_width, int tar
             g_logger.info("VIDEO_DEC: Using pre-warmed video context for: {}", path.c_str());
             m_anchor_set.store(false, std::memory_order_release);
             if (!prewarm) {
+                m_is_prewarm.store(false, std::memory_order_relaxed);
                 {
                     std::lock_guard queue_lock(m_queue_mtx);
                     m_prewarm_limit.store(0, std::memory_order_relaxed);
@@ -404,6 +405,7 @@ bool VideoDecoder::start_impl(const std::string& path, int target_width, int tar
     constexpr size_t warm_bytes = 48 * 1024 * 1024;
     const size_t warm_limit = std::max(size_t{1}, warm_bytes / estimated_frame_bytes(target_width, target_height));
     m_prewarm_limit.store(prewarm ? warm_limit : 0, std::memory_order_relaxed);
+    m_is_prewarm.store(prewarm, std::memory_order_relaxed);
     m_eof.store(false);
     m_anchor_set.store(false);
     m_v0_set.store(false);
@@ -519,6 +521,7 @@ bool VideoDecoder::get_frame(VideoFrame& out) {
     m_frame_queue.pop();
     // The first consumer pop begins playback. The worker can now refill to
     // its normal lookahead limit, including after waiting on a full warm queue.
+    m_is_prewarm.store(false, std::memory_order_relaxed);
     m_prewarm_limit.store(0, std::memory_order_relaxed);
     m_queue_cv.notify_one();
     return true;
@@ -560,12 +563,32 @@ void VideoDecoder::decode_loop() {
     };
     fmt_ctx->interrupt_callback.opaque = &io_data;
 
+    auto format_av_err = [](int rc) -> std::string {
+        char buf[AV_ERROR_MAX_STRING_SIZE]{};
+        av_strerror(rc, buf, sizeof(buf));
+        return buf[0] ? std::string(buf) : std::to_string(rc);
+    };
+    auto is_storage_io_error = [](int rc, bool timed_out) -> bool {
+        return timed_out || rc == AVERROR_EXIT || rc == AVERROR(ETIMEDOUT) ||
+               rc == AVERROR(EIO) || rc == AVERROR(ESTALE) || rc == AVERROR(EHOSTDOWN) ||
+               rc == AVERROR(EHOSTUNREACH) || rc == AVERROR(ENETUNREACH) || rc == AVERROR(ECONNRESET);
+    };
+
     if (fmt_ctx->interrupt_callback.callback(&io_data)) return;
-    if (open_local_video_input(&fmt_ctx, m_path.c_str()) != 0 ||
-        io_data.start_time + IO_TIMEOUT_US < av_gettime_relative()) {
+    const int open_rc = open_local_video_input(&fmt_ctx, m_path.c_str());
+    const bool open_timed_out = (av_gettime_relative() - io_data.start_time > IO_TIMEOUT_US);
+    if (open_rc != 0 || open_timed_out) {
         if (!m_running.load()) return;
-        g_logger.error("VIDEO_DEC: Failed to open {}", m_path.c_str());
-        trigger_error(532);
+        const std::string reason = open_timed_out ? "I/O timeout" : format_av_err(open_rc);
+        if (m_is_prewarm.load(std::memory_order_relaxed)) {
+            g_logger.warn("VIDEO_DEC: Pre-warm failed to open {} ({})", m_path.c_str(), reason);
+        } else if (is_storage_io_error(open_rc, open_timed_out)) {
+            g_logger.warn("VIDEO_DEC: Storage/IO error opening {} ({})", m_path.c_str(), reason);
+            trigger_error(101);
+        } else {
+            g_logger.error("VIDEO_DEC: Failed to open {} ({})", m_path.c_str(), reason);
+            trigger_error(532);
+        }
         m_start_failed.store(true);
         m_running.store(false);
 
@@ -579,11 +602,21 @@ void VideoDecoder::decode_loop() {
     fmt_ctx->probesize = 500000;              // 500 KB probe chunk instead of default 5 MB
     fmt_ctx->max_analyze_duration = 1000000; // 1s analyze duration max
 
-    if (avformat_find_stream_info(fmt_ctx, nullptr) < 0 ||
-        io_data.start_time + IO_TIMEOUT_US < av_gettime_relative()) {
+    io_data.start_time = av_gettime_relative();
+    const int probe_rc = avformat_find_stream_info(fmt_ctx, nullptr);
+    const bool probe_timed_out = (av_gettime_relative() - io_data.start_time > IO_TIMEOUT_US);
+    if (probe_rc < 0 || probe_timed_out) {
         if (!m_running.load()) return;
-        g_logger.error("VIDEO_DEC: Failed to find stream info for {}", m_path.c_str());
-        trigger_error(532);
+        const std::string reason = probe_timed_out ? "I/O timeout" : format_av_err(probe_rc);
+        if (m_is_prewarm.load(std::memory_order_relaxed)) {
+            g_logger.warn("VIDEO_DEC: Pre-warm failed to probe stream info for {} ({})", m_path.c_str(), reason);
+        } else if (is_storage_io_error(probe_rc, probe_timed_out)) {
+            g_logger.warn("VIDEO_DEC: Storage/IO error probing stream info for {} ({})", m_path.c_str(), reason);
+            trigger_error(101);
+        } else {
+            g_logger.error("VIDEO_DEC: Failed to find stream info for {} ({})", m_path.c_str(), reason);
+            trigger_error(532);
+        }
         m_start_failed.store(true);
         avformat_close_input(&fmt_ctx);
         m_running.store(false);
@@ -703,7 +736,7 @@ void VideoDecoder::decode_loop() {
     if (!vc) {
     av_buffer_unref(&hw_dev);
         g_logger.error("VIDEO_DEC: Unsupported video codec for {}", m_path.c_str());
-        trigger_error(533);
+        if (!m_is_prewarm.load(std::memory_order_relaxed)) trigger_error(533);
         avformat_close_input(&fmt_ctx);
         m_running.store(false);
 
@@ -954,7 +987,7 @@ void VideoDecoder::decode_loop() {
             if (q_sz < 10 && crawl_count < 10) {
                 if (++crawl_strikes >= 2) {
                     g_logger.error("VIDEO_DEC: [E530] Frame crawl detected ({} frames/3s window, queue_size={}): HW M2M pipeline stalled, disabling HW accel for this session, advancing item", crawl_count, q_sz);
-                    trigger_error(530);
+                    if (!m_is_prewarm.load(std::memory_order_relaxed)) trigger_error(530);
                     hw_disabled_session.store(true, std::memory_order_relaxed);
 
                     eof = true;
@@ -980,6 +1013,15 @@ void VideoDecoder::decode_loop() {
         if (ret < 0) {
             g_logger.info("VIDEO_DEC: av_read_frame error ret={} (AVERROR_EOF={}, AVERROR(EAGAIN)={})", ret, AVERROR_EOF, AVERROR(EAGAIN));
             if (ret != AVERROR_EOF) {
+                const bool read_timed_out = (av_gettime_relative() - io_data.start_time > IO_TIMEOUT_US);
+                if (!m_running.load() || is_storage_io_error(ret, read_timed_out)) {
+                    g_logger.warn("VIDEO_DEC: Storage/IO error during demux ({}), stopping item {}",
+                                  read_timed_out ? "I/O timeout" : format_av_err(ret), m_path.c_str());
+                    if (m_running.load() && !m_is_prewarm.load(std::memory_order_relaxed)) trigger_error(101);
+                    av_packet_unref(pkt);
+                    eof = true;
+                    break;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 if (++consecutive_demux_fails > 100) {
                     g_logger.warn("VIDEO_DEC: Packet starvation detected (100 consecutive failed reads), triggering EOF recovery for {}", m_path.c_str());
@@ -987,7 +1029,7 @@ void VideoDecoder::decode_loop() {
                     break;
                 }
                 g_logger.warn("VIDEO_DEC: [E527] av_read_frame error ret={}, bypassing corrupt packet", ret);
-                trigger_error(527);
+                if (!m_is_prewarm.load(std::memory_order_relaxed)) trigger_error(527);
                 av_packet_unref(pkt);
                 continue;
             }
@@ -1225,7 +1267,7 @@ void VideoDecoder::decode_loop() {
             [[unlikely]]
             if (ret < 0) {
                 g_logger.warn("VIDEO_DEC: [E527] Bad frame ret={}, skipping frame", ret);
-                trigger_error(527);
+                if (!m_is_prewarm.load(std::memory_order_relaxed)) trigger_error(527);
                 av_frame_unref(frame);
                 continue;
             }
@@ -1233,7 +1275,7 @@ void VideoDecoder::decode_loop() {
             // Skip corrupted noise frames flagged by decoder
             if (frame->decode_error_flags != 0 || (frame->flags & AV_FRAME_FLAG_CORRUPT)) {
                 g_logger.warn("VIDEO_DEC: [E527] Skipping corrupt frame flags=0x{} error=0x{}", frame->flags, frame->decode_error_flags);
-                trigger_error(527);
+                if (!m_is_prewarm.load(std::memory_order_relaxed)) trigger_error(527);
                 av_frame_unref(frame);
                 continue;
             }
@@ -1261,7 +1303,7 @@ void VideoDecoder::decode_loop() {
                     av_frame_unref(frame); // Release V4L2 output buffer immediately to prevent DPB overflow
                 } else {
                     g_logger.warn("VIDEO_DEC: av_hwframe_transfer_data failed, skipping frame");
-                    trigger_error(528);
+                    if (!m_is_prewarm.load(std::memory_order_relaxed)) trigger_error(528);
                     av_frame_free(&tmp_sw);
                     av_frame_unref(frame);
                     continue;

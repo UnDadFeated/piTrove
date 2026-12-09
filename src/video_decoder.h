@@ -103,6 +103,7 @@ private:
  bool start_impl(const std::string& path, int target_width, int target_height, bool prewarm);
  std::atomic<size_t> m_max_queued_frames{512};
  std::atomic<size_t> m_prewarm_limit{0};
+ std::atomic<bool> m_is_prewarm{false};
  std::atomic<bool> m_decode_fast{false}; // decoder runs well ahead of realtime -> bounded lookahead
  std::string m_path;
  mutable std::mutex m_path_mtx;

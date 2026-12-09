@@ -3,6 +3,7 @@
 #include "config.h"
 #include <SDL3/SDL.h>
 #include <filesystem>
+#include <fstream>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -177,6 +178,24 @@ int main() {
         }
         path = std::string(directory) + "/audio-only.nut"; make_media(path, false);
         { VideoDecoder decoder; decoder.start(path, 64, 48); check(until([&] { return decoder.is_eof(); }) && decoder.has_start_failed(), "no-video input did not latch failure"); }
+        {
+            const std::string corrupt = std::string(directory) + "/corrupt.mp4";
+            { std::ofstream out(corrupt, std::ios::binary); out << "not a valid mp4 container"; }
+            g_active_error_code.store(0);
+            VideoDecoder prewarm_dec;
+            check(prewarm_dec.prewarm(corrupt, 64, 48), "corrupt prewarm did not start");
+            check(until([&] { return prewarm_dec.is_eof(); }) && prewarm_dec.has_start_failed(), "corrupt prewarm did not fail cleanly");
+            check(g_active_error_code.load() == 0, "background prewarm failure triggered an active display error");
+            prewarm_dec.stop();
+
+            VideoDecoder active_dec;
+            check(active_dec.start(corrupt, 64, 48), "corrupt active start did not launch");
+            check(until([&] { return active_dec.is_eof(); }) && active_dec.has_start_failed(), "corrupt active open did not fail cleanly");
+            check(g_active_error_code.load() == 532, "corrupt active video did not trigger E532");
+            clear_error(532);
+            check(g_active_error_code.load() == 0, "clear_error(532) did not clear E532");
+            active_dec.stop();
+        }
         SDL_Quit(); std::filesystem::remove_all(directory);
         std::cout << "Decoder restart, audio failures, legacy audio and allocation regressions passed\n";
     } catch (const std::exception& error) {

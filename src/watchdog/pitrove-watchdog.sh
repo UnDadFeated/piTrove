@@ -228,10 +228,12 @@ load_wdog_conf() {
         if [[ "$line" =~ ^[[:space:]]*([A-Z_]+)=(.*)$ ]]; then
             key="${BASH_REMATCH[1]}"
             val="${BASH_REMATCH[2]}"
-            if [[ "$val" =~ ^"(.*)"$ ]]; then
-                val="${BASH_REMATCH[1]}"
-            elif [[ "$val" =~ ^'(.*)'$ ]]; then
-                val="${BASH_REMATCH[1]}"
+            if [[ "$val" == \"*\" && ${#val} -ge 2 ]]; then
+                val="${val#\"}"
+                val="${val%\"}"
+            elif [[ "$val" == \'*\' && ${#val} -ge 2 ]]; then
+                val="${val#\'}"
+                val="${val%\'}"
             fi
             case "$key" in
                 GATEWAY) GATEWAY="$val" ;;

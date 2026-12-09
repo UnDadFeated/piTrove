@@ -2616,6 +2616,12 @@ int main(int argc, char** argv) {
                             if (publish && g_cache) g_cache->upsert(item, 0);
                         }
                     }
+                    if (!video.displayed_pts) {
+                        for (int code : {101, 201, 202, 527, 528, 529, 530, 532, 533}) clear_error(code);
+                        g_consecutive_failures.store(0);
+                        if (g_offline_mode.exchange(false))
+                            g_logger.info("SLIDESHOW: Exiting Offline Recovery Mode. Connection to NAS restored.");
+                    }
                     g_video_decoder.note_presentation_start(frame.pts);
                     if (synced) {
                         while (ticks - due(frame.pts) > 40.0) {
@@ -2843,8 +2849,7 @@ int main(int argc, char** argv) {
                     displayed_twin_path = target.twin ? target.twin->path : std::string{};
                     item_timer = 0.0;
                     photo_retry_at = {};
-                    clear_error(201);
-                    clear_error(101);
+                    for (int code : {101, 201, 202, 527, 528, 529, 530, 532, 533}) clear_error(code);
                     g_consecutive_failures.store(0);
                     if (g_offline_mode.exchange(false))
                         g_logger.info("SLIDESHOW: Exiting Offline Recovery Mode. Connection to NAS restored.");
@@ -3129,7 +3134,7 @@ int main(int argc, char** argv) {
                 }
                 g_preload->enqueue(photo);
                 g_preload->enqueue(twin);
-                if (!warm_video.empty()) {
+                if (!warm_video.empty() && !g_offline_mode.load()) {
                     if (!video.started && (g_video_decoder.is_running() || g_video_decoder.has_frames()) &&
                         g_video_decoder.get_current_path() != warm_video) {
                         stop_video();

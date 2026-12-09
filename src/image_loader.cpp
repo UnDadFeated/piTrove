@@ -819,10 +819,10 @@ std::vector<uint8_t> ImageLoader::read_file_to_buffer(const std::string& path, s
         return {};
     }
 
-    // Stall-based timeout (8s without read progress, 30s total cap) prevents false E101
-    // timeouts on valid multi-MB NAS images during Wi-Fi jitter or HDD spin-up.
+    // Stall-based timeout (15s without read progress, 30s total cap) prevents false E101
+    // timeouts on valid multi-MB NAS images during Wi-Fi jitter, heavy NAS load, or HDD spin-up.
     const int64_t start_ms = steady_ms_now();
-    constexpr int64_t stall_timeout_ms = 8000;
+    constexpr int64_t stall_timeout_ms = 15000;
     constexpr int64_t total_timeout_ms = 30000;
     std::unique_lock lock(task->mutex);
     bool finished = false;

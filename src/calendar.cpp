@@ -504,6 +504,7 @@ void GoogleCalendar::stop() {
         m_allow_io.store(false);
     }
     if (m_worker_thread.joinable()) m_worker_thread.join();
+    clear_error(536);
 }
 
 std::vector<CalendarEvent> GoogleCalendar::get_events() const {

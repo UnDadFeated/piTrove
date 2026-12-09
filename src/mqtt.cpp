@@ -301,4 +301,5 @@ void stop_mqtt_client() {
     const int rc = mosquitto_disconnect(client);
     mosquitto_loop_stop(client, rc != MOSQ_ERR_SUCCESS);
     mosquitto_destroy(client);
+    clear_error(701);
 }
