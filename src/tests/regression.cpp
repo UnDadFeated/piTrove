@@ -312,6 +312,16 @@ static void test_cache_migration() {
     const fs::path root(path);
     struct Cleanup { fs::path root; ~Cleanup() { fs::remove_all(root); } } cleanup{root};
     auto database = (root / "cache.db").string();
+    {
+        const auto other = root / "other.db";
+        std::ofstream(other) << "preserve";
+        fs::create_symlink(other, database);
+        CacheManager linked;
+        check(!linked.open(path), "accepted a symlink as the media cache");
+        check(fs::is_symlink(database) && fs::file_size(other) == 8,
+              "cache recovery replaced a symlink or damaged its target");
+        fs::remove(database);
+    }
 
     sqlite3* legacy = nullptr;
     check(sqlite3_open(database.c_str(), &legacy) == SQLITE_OK, "legacy database open failed");

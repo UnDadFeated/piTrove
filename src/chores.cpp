@@ -183,19 +183,26 @@ Result Store::save_chore(Chore c, int64_t expected_revision) {
     return mutate(c.id ? update : "INSERT INTO chores(person_id,title,repeat,date,time) VALUES(?,?,?,?,?)",
                   fields, c.id, check_revision);
 }
-Result Store::delete_chore(int64_t id) {
+Result Store::delete_chore(int64_t id, int64_t expected_revision) {
     std::lock_guard lock(mutex);
     if (!db) return bad(Code::unavailable,"Chore storage is unavailable");
     if (id<=0) return bad(Code::invalid,"Invalid chore id");
     if (std::none_of(cached.chores.begin(),cached.chores.end(),[&](auto& v){return v.id==id;})) return bad(Code::not_found,"Chore no longer exists");
+    if (expected_revision < 0) return bad(Code::invalid, "Invalid chore revision");
+    if (expected_revision)
+        return mutate("DELETE FROM chores WHERE id=? AND revision=?",
+                      {std::to_string(id), std::to_string(expected_revision)}, id, true);
     return mutate("DELETE FROM chores WHERE id=?",{std::to_string(id)},id);
 }
-Result Store::set_completed(int64_t id, const std::string& date, bool completed, std::string_view today) {
+Result Store::set_completed(int64_t id, const std::string& date, bool completed, std::string_view today, int64_t expected_revision) {
     std::lock_guard lock(mutex);
     if (!db) return bad(Code::unavailable,"Chore storage is unavailable");
     if (id<=0) return bad(Code::invalid,"Invalid chore id");
     auto it=std::find_if(cached.chores.begin(),cached.chores.end(),[&](auto& c){return c.id==id;});
     if (it==cached.chores.end()) return bad(Code::not_found,"Chore no longer exists");
+    if (expected_revision < 0) return bad(Code::invalid, "Invalid chore revision");
+    if (expected_revision && expected_revision != it->revision)
+        return bad(Code::conflict, "This chore changed. Refresh the board and try again.");
     if (!valid_date(date) || (it->repeat=="once" && date!=it->date)) return bad(Code::invalid,"Completion date must match the chore occurrence");
     if (it->repeat == "daily" && !today.empty() && date != today)
         return bad(Code::conflict, "A new local day has started. Refresh the board and try again.");

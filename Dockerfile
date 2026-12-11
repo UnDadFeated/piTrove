@@ -1,4 +1,4 @@
-FROM debian:trixie@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6 AS debian-base
+FROM debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 AS debian-base
 ENV DEBIAN_FRONTEND=noninteractive
 ARG LIBXML2_DEBIAN_VERSION=2.12.7+dfsg+really2.9.14-2.1+deb13u3
 

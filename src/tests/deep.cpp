@@ -386,11 +386,10 @@ static void test_news_zip_and_geo() {
     check(getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &len) == 0, "news mock getsockname failed");
     const int port = ntohs(addr.sin_port);
 
-    std::atomic<bool> stop{false};
     std::atomic<int> mode{0}; // 0=geo succeeds, 1=geo 200 empty -> search fallback, 2=geo 429 -> no search fallback
-    std::atomic<int> search_hits{0};
-    std::jthread server([&] {
-        while (!stop.load()) {
+    std::atomic<int> search_hits{0}, google_hits{0};
+    std::jthread server([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
             pollfd pfd{srv, POLLIN, 0};
             if (poll(&pfd, 1, 50) <= 0) continue;
             int c = accept(srv, nullptr, nullptr);
@@ -398,6 +397,7 @@ static void test_news_zip_and_geo() {
             std::string raw; http_protocol::Request req;
             if (http_protocol::receive(c, raw, req, 2000) == http_protocol::Result::complete) {
                 std::string status = "200 OK", body;
+                if (req.path.starts_with("/gnews/")) ++google_hits;
                 if (req.path == "/zip/us/95624") {
                     body = R"({"post code":"95624","places":[{"place name":"Elk Grove","state abbreviation":"CA"}]})";
                 } else if (req.path.starts_with("/gnews/rss/headlines/section/geo/")) {
@@ -408,14 +408,17 @@ static void test_news_zip_and_geo() {
                             <item><title>Blocked obituary story - Legacy.com</title><pubDate>Sat, 05 Dec 2026 11:00:00 GMT</pubDate><source>legacy.com</source></item>
                             <item><title>Sacramento council approves transit plan - CapRadio</title><pubDate>Sat, 05 Dec 2026 10:30:00 -0800</pubDate><source>CapRadio</source></item>
                         </channel></rss>)";
-                    } else if (mode.load() == 1) {
+                    } else if (mode.load() == 1 || mode.load() == 3) {
                         body = R"(<?xml version="1.0"?><rss><channel></channel></rss>)";
+                    } else if (mode.load() == 4) {
+                        body = "<html>temporarily unavailable</html>";
                     } else {
                         status = "429 Too Many Requests";
                         body = "rate limited";
                     }
                 } else if (req.path.starts_with("/gnews/rss/search")) {
                     search_hits.fetch_add(1);
+                    if (mode.load() == 3) status = "429 Too Many Requests";
                     body = R"(<?xml version="1.0"?><rss><channel>
                         <item><title>Fallback regional update - Local News</title><pubDate>Sat, 05 Dec 2026 09:00:00 GMT</pubDate><source>Local News</source></item>
                     </channel></rss>)";
@@ -455,14 +458,37 @@ static void test_news_zip_and_geo() {
     st = ticker.get_status_json();
     check(search_hits.load() == 1 && st.find("Fallback regional update") != std::string::npos, "empty /geo/ did not fall back to search");
 
-    // Mode 2: HTTP 429 on /geo/ must NOT hammer /rss/search
+    mode.store(4);
+    ticker.sync();
+    check(ticker.get_status_json().find("Fallback regional update") != std::string::npos,
+          "a non-RSS response erased cached news");
+
+    mode.store(3);
+    const int before_fallback = google_hits.load();
+    ticker.sync();
+    ticker.sync();
+    check(google_hits == before_fallback + 2 && ticker.get_last_error() == 537,
+          "fallback throttling failed to pause all Google News requests");
+    check(ticker.get_status_json().find("Fallback regional update") != std::string::npos,
+          "failed fallback erased last good news");
+
     mode.store(2);
+    const int before_geo = google_hits.load();
     NewsTicker ticker429;
     ticker429.sync();
-    check(search_hits.load() == 1, "HTTP 429 on /geo/ erroneously hammered /rss/search");
+    ticker429.sync();
+    check(google_hits == before_geo + 1, "geo throttling did not pause world news and retries");
+    {
+        std::unique_lock lock(g_config_mtx);
+        g_cfg.news_local_query = "Another city";
+    }
+    ticker.sync();
+    check(ticker.get_status_json().find("Fallback regional update") == std::string::npos,
+          "previous location headlines displayed under a new city");
+    check(google_hits == before_geo + 1, "changing location bypassed provider cooldown");
 
     mock_news_port.store(0);
-    stop.store(true);
+    server.request_stop();
     server.join();
     close(srv);
 }

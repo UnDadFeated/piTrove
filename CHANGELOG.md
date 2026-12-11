@@ -1,3 +1,12 @@
+### Release v18.4.15
+
+- Pause local, fallback and world Google News requests together after a rate limit. Keep good feeds during temporary failures and clear headlines that belong to an old location or filter.
+- Check the chore revision when completing or deleting from the web board. Reject duplicate form fields and ambiguous content types, while allowing older clients to omit revisions.
+- Retry whole audio packets when the SDL output queue has limited space. Verify that clearing a video error preserves an unrelated storage warning.
+- Save screenshots with private atomic writes. Limit automatic cleanup to generated captures and reject symlinks when opening the media cache.
+- Preserve multiline defaults during configuration merges. Guard scheduled updates against the wrong checkout, bound mount checks and use exact fstab mount matches. Require confirmation from systemd before restarting a frame when Docker's status probe fails.
+- Refresh the pinned Debian base, exclude private app and environment files from Docker builds, check each shell script in CI and share compilation of common regression dependencies.
+
 ### Release v18.4.14
 - **Fix stuck E532 red error box & transient NAS video errors:** Treat per-item video errors (`E527`–`E535`) as media errors in the error overlay console and clear them whenever the next healthy photo or video displays, preventing a single failed video from leaving a permanent red error banner on screen.
 - **Background video pre-warm & storage I/O handling:** Prevent background video pre-warm failures from raising active display errors, skip video pre-warming during Offline Recovery Mode, log FFmpeg `av_strerror` details, refresh the 30s I/O timeout before stream probing, classify storage/NAS timeouts as transient `E101` instead of `E532`, stop demux retries immediately on I/O timeout, and raise `ImageLoader::read_file_to_buffer` stall timeout from 8s to 15s for slow/spinning-up NAS drives.

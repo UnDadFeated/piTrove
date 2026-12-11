@@ -119,6 +119,14 @@ def verify(port, cache, version):
 
     status, _, payload = request("/api/screenshot", KEY)
     assert status == 200 and payload.startswith(b"\x89PNG"), status
+    shots = cache.parent / "screenshots"
+    assert (shots / "personal.png").read_bytes() == b"keep"
+    captures = list(shots.glob("screenshot_*.png"))
+    assert len(captures) == 50
+    latest = next(file for file in captures if file.read_bytes() == payload)
+    assert latest.stat().st_mode & 0o777 == 0o600
+    assert request("/api/screenshots/" + latest.name, KEY)[2] == payload
+    assert not list(shots.glob("*.tmp*"))
     for _ in range(5):
         assert request("/api/status", "fixture-invalid")[0] == 401
     assert request("/api/status", KEY)[0] == 429
@@ -139,6 +147,11 @@ def smoke(image):
         root = Path(directory)
         for name in ("config", "media", "cache", "logs", "screenshots"):
             (root / name).mkdir()
+        shots = root / "screenshots"
+        (shots / "personal.png").write_bytes(b"keep")
+        os.utime(shots / "personal.png", (1, 1))
+        for number in range(50):
+            (shots / f"screenshot_20260101_120000_{number}.png").touch()
         with socket.socket() as server:
             server.bind(("127.0.0.1", 0))
             port = server.getsockname()[1]

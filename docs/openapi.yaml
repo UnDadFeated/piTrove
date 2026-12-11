@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: piTrove Control API
-  version: 18.4.14
+  version: 18.4.15
   description: |
     HTTP control surface exposed by the piTrove slideshow process.
 
@@ -183,6 +183,7 @@ paths:
               required: [id]
               properties:
                 id: { type: string }
+                revision: { type: string, description: "Optional revision from GET /api/chores. A stale revision returns 409." }
       responses: *choreMutation
 
   /api/chores/tasks/complete:
@@ -199,6 +200,7 @@ paths:
               required: [id, date, completed]
               properties:
                 id: { type: string }
+                revision: { type: string, description: "Optional revision from GET /api/chores. A stale revision returns 409." }
                 date: { type: string }
                 completed: { type: string }
       responses: *choreMutation

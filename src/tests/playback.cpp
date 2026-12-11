@@ -119,8 +119,38 @@ static void test_restart() {
     bool stopped = until([] { return interrupted.load(); });
     bool ordered = stopped && !restarted && decoder.get_current_path() == "old-input";
     input_mode = 2; release_input = true; restart.join();
+    check(until([&] { return decoder.is_eof(); }), "replacement input did not finish");
     decoder.stop(); input_mode = 0;
     check(ordered, "start reset state before the old worker joined");
+    check(is_error_active(101), "failed replacement input did not report a storage error");
+    clear_error(101);
+}
+static bool nearly_full = false;
+static int submitted_bytes = 0;
+extern "C" int __real_SDL_GetAudioStreamQueued(SDL_AudioStream*);
+extern "C" int __wrap_SDL_GetAudioStreamQueued(SDL_AudioStream* stream) {
+    if (nearly_full) return (48000 * 16 - 1) * 4;
+    return __real_SDL_GetAudioStreamQueued(stream);
+}
+extern "C" bool __real_SDL_PutAudioStreamData(SDL_AudioStream*, const void*, int);
+extern "C" bool __wrap_SDL_PutAudioStreamData(SDL_AudioStream* stream, const void* data, int bytes) {
+    if (!__real_SDL_PutAudioStreamData(stream, data, bytes)) return false;
+    submitted_bytes += bytes;
+    return true;
+}
+static void test_audio_backpressure(const std::string& path) {
+    VideoDecoder decoder;
+    decoder.set_av_sync(false);
+    check(decoder.start(path, 64, 48) && until([&] { return decoder.is_eof(); }),
+          "audio backpressure fixture did not finish");
+    submitted_bytes = 0;
+    nearly_full = true;
+    decoder.note_presentation_start(0.0);
+    nearly_full = false;
+    check(submitted_bytes == 0, "partially queued an audio packet");
+    decoder.set_displayed_pts(0.0);
+    check(submitted_bytes == 3 * 1600 * 4, "retry dropped or duplicated queued audio");
+    decoder.stop();
 }
 static void test_audio(const std::string& path) {
     for (auto fault : {AudioFault::none, AudioFault::open, AudioFault::create, AudioFault::bind, AudioFault::pause}) {
@@ -144,7 +174,7 @@ int main() {
         g_logger.level = LogLevel::ERROR;
         { std::unique_lock lock(g_config_mtx); g_cfg.video_decode_budget_enabled = false; }
         std::string path = std::string(directory) + "/sample.nut"; make_media(path);
-        test_restart(); test_audio(path);
+        test_restart(); test_audio(path); test_audio_backpressure(path);
         const std::string long_path = std::string(directory) + "/queued.nut";
         make_media(long_path, true, 720);
         {
@@ -181,19 +211,24 @@ int main() {
         {
             const std::string corrupt = std::string(directory) + "/corrupt.mp4";
             { std::ofstream out(corrupt, std::ios::binary); out << "not a valid mp4 container"; }
-            g_active_error_code.store(0);
+            check(g_active_error_code.load() == 0, "prior decoder test left a pending error");
             VideoDecoder prewarm_dec;
             check(prewarm_dec.prewarm(corrupt, 64, 48), "corrupt prewarm did not start");
             check(until([&] { return prewarm_dec.is_eof(); }) && prewarm_dec.has_start_failed(), "corrupt prewarm did not fail cleanly");
             check(g_active_error_code.load() == 0, "background prewarm failure triggered an active display error");
             prewarm_dec.stop();
 
+            // A parser failure must leave unrelated active errors intact on recovery.
+            trigger_error(101);
             VideoDecoder active_dec;
             check(active_dec.start(corrupt, 64, 48), "corrupt active start did not launch");
             check(until([&] { return active_dec.is_eof(); }) && active_dec.has_start_failed(), "corrupt active open did not fail cleanly");
             check(g_active_error_code.load() == 532, "corrupt active video did not trigger E532");
             clear_error(532);
-            check(g_active_error_code.load() == 0, "clear_error(532) did not clear E532");
+            check(!is_error_active(532) && g_active_error_code.load() == 101,
+                  "clearing E532 did not restore the pending storage error");
+            clear_error(101);
+            check(g_active_error_code.load() == 0, "resolved storage error remained visible");
             active_dec.stop();
         }
         SDL_Quit(); std::filesystem::remove_all(directory);

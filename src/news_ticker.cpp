@@ -245,10 +245,13 @@ std::string NewsTicker::geocode_us_zip(const std::string& zip5) {
 
 std::string NewsTicker::execute_http_get(const std::string& url, FeedState& feed, bool& unchanged,
                                          long& out_http_code, uint64_t generation) {
-    (void)generation;
     out_http_code = 0;
-    if (feed.url != url) feed = {url, 0, {}, 30};
-    if (std::chrono::steady_clock::now() < feed.retry_after) return {};
+    if (feed.url != url) feed = {url, 0};
+    {
+        std::lock_guard fetch(m_fetch_mtx);
+        if (generation != m_fetch_generation || !m_allow_io.load()) return {};
+    }
+    if (std::chrono::steady_clock::now() < m_news_retry_after) return {};
     CURL* curl = curl_easy_init();
     if (!curl) return {};
 
@@ -280,12 +283,12 @@ std::string NewsTicker::execute_http_get(const std::string& url, FeedState& feed
     out_http_code = (res == CURLE_OK) ? http_code : 0;
 
     if (res == CURLE_OK && http_code == 429) {
-        feed.retry_after = std::chrono::steady_clock::now() +
-            std::chrono::seconds(std::clamp<curl_off_t>(delay, feed.backoff_seconds, 24 * 3600));
-        feed.backoff_seconds = std::min(feed.backoff_seconds * 2, 3600);
+        // Local, fallback and world requests all use the same Google News host.
+        m_news_retry_after = std::chrono::steady_clock::now() +
+            std::chrono::seconds(std::clamp<curl_off_t>(delay, m_backoff_seconds, 24 * 3600));
+        m_backoff_seconds = std::min(m_backoff_seconds * 2, 4 * 3600);
     } else if (res == CURLE_OK && http_code == 304) {
         unchanged = true;
-        feed.backoff_seconds = 30;
         return {};
     }
     if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
@@ -293,8 +296,13 @@ std::string NewsTicker::execute_http_get(const std::string& url, FeedState& feed
         return {};
     }
 
-    feed.backoff_seconds = 30;
-    if (!response_string.empty() && modified > 0) feed.modified = modified;
+    // A proxy error page must not displace usable headlines or its validator.
+    if (response_string.find("<channel") == std::string::npos ||
+        response_string.find("</channel>") == std::string::npos) {
+        out_http_code = 0;
+        return {};
+    }
+    feed.modified = std::max<curl_off_t>(0, modified);
     return response_string;
 }
 
@@ -474,10 +482,10 @@ void NewsTicker::fetch_once(uint64_t generation) {
                 bool fallback_unchanged = false;
                 long fallback_code = 0;
                 std::string fallback_xml = execute_http_get(search_url, fallback_feed, fallback_unchanged, fallback_code, generation);
-                if (!fallback_xml.empty()) {
-                    local_xml = std::move(fallback_xml);
-                    raw_local = parse_rss(local_xml, tz, blacklist);
-                }
+                // A validator for the empty geo response cannot validate search results.
+                local_feed.modified = 0;
+                local_xml = std::move(fallback_xml);
+                raw_local = parse_rss(local_xml, tz, blacklist);
             }
         } else {
             std::string local_query_with_time = resolved_location;
@@ -557,6 +565,7 @@ void NewsTicker::fetch_once(uint64_t generation) {
         if (local_q != trim(g_cfg.news_local_query) || tz != g_cfg.timezone || blacklist != g_cfg.news_blacklist) return;
         m_local_feed = local_q.empty() ? FeedState{} : std::move(local_feed);
         m_global_feed = std::move(global_feed);
+        const bool filters_changed = blacklist != m_feed_blacklist || tz != m_feed_timezone;
         m_feed_blacklist = std::move(blacklist);
         m_feed_timezone = tz;
         m_geocode_zip = std::move(next_zip);
@@ -564,12 +573,13 @@ void NewsTicker::fetch_once(uint64_t generation) {
         std::unique_lock lk(m_items_mtx);
         const bool loc_changed = m_local_location != resolved_location;
         m_local_location = resolved_location;
-        const bool local_changed = local_fetched || (local_q.empty() && !m_local_items.empty());
-        if (local_changed) m_local_items = std::move(local_items);
-        if (global_fetched) m_global_items = std::move(global_items);
-        if (local_changed || global_fetched || loc_changed) ++m_items_generation;
+        // A failed refresh can keep cached headlines only for the same location and filters.
+        if (local_fetched || loc_changed || filters_changed) m_local_items = std::move(local_items);
+        if (global_fetched || filters_changed) m_global_items = std::move(global_items);
+        if (local_fetched || global_fetched || loc_changed || filters_changed) ++m_items_generation;
         const bool local_ok = local_q.empty() || local_fetched || local_unchanged;
         const bool global_ok = global_fetched || global_unchanged;
+        if (local_ok && global_ok) m_backoff_seconds = 1800;
         m_last_error.store(local_ok && global_ok ? 0 : 537);
         if (!local_fetched && !global_fetched && !local_unchanged && !global_unchanged) return;
         m_last_fetch_time.store(now);

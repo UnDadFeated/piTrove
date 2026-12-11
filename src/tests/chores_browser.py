@@ -135,7 +135,16 @@ with tempfile.TemporaryDirectory(prefix='pitrove-chrome-', ignore_cleanup_errors
             shot = call('Page.captureScreenshot', {'format': 'png', 'captureBeyondViewport': True})
             with open('/artifacts/chores-mobile.png','wb') as output:
                 output.write(base64.b64decode(shot['data']))
+        # A second client can change a task while this page is idle.
+        api('/api/chores/tasks/save', {
+            'id': task['id'], 'person_id': task['person_id'], 'title': 'Revised elsewhere',
+            'repeat': 'once', 'date': task['date'], 'all_day': '1', 'revision': task['revision'],
+        })
         js("window.confirm=()=>true; document.querySelector('.task-actions button:last-child').click()")
+        wait("document.querySelector('.task-title')?.textContent.includes('Revised elsewhere')")
+        wait("!document.getElementById('error').hidden")
+        assert len(api('/api/chores')['chores']) == 1, 'Stale browser deleted a changed chore'
+        js("document.querySelector('.task-actions button:last-child').click()")
         wait("document.querySelectorAll('.task').length===0")
         wait("!document.querySelector('.person-actions button:last-child').disabled")
         js("document.querySelector('.person-actions button:last-child').click()")

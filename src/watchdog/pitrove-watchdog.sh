@@ -52,7 +52,7 @@ is_network_mount() {
     if [[ "$CIFS_MOUNT" == "/mnt/nas" ]]; then
         return 0
     fi
-    if command -v findmnt >/dev/null 2>&1 && findmnt --fstab --target "$CIFS_MOUNT" >/dev/null 2>&1; then
+    if command -v findmnt >/dev/null 2>&1 && findmnt --fstab --mountpoint "$CIFS_MOUNT" >/dev/null 2>&1; then
         return 0
     fi
     if timeout -k 1 5 mountpoint -q "$CIFS_MOUNT" 2>/dev/null; then
@@ -91,6 +91,14 @@ nas_is_healthy() {
 
 container_health() {
     timeout -k 1 5 docker inspect --format='{{if ne .State.Status "running"}}{{.State.Status}}{{else if .State.Health}}{{.State.Health.Status}}{{else}}running{{end}}' "$DOCKER_CONTAINER" 2>/dev/null
+}
+
+# A missing Docker result can also mean that the daemon was slow. Require
+# systemd to positively confirm the service is stopped before recovering.
+service_is_inactive() {
+    local state
+    state=$(timeout -k 1 5 systemctl show --property=ActiveState --value piTrove.service 2>/dev/null) || return 1
+    [[ "$state" == inactive || "$state" == failed ]]
 }
 
 # The caller has already checked that the host NAS is readable.
@@ -174,7 +182,7 @@ recover_online() {
         NAS_FAILURES=0
         health=$(container_health || true)
         if [[ "$health" == unhealthy || "$health" == exited || "$health" == dead || "$health" == created ]] ||
-           { [[ -z "$health" ]] && ! timeout -k 1 5 systemctl is-active --quiet piTrove.service 2>/dev/null; }; then
+           { [[ -z "$health" ]] && service_is_inactive; }; then
             STARTING_TICKS=0
             reason="piTrove is inactive or unhealthy (state: ${health:-missing})."
         elif [[ "$health" == healthy || "$health" == running ]]; then
@@ -202,7 +210,8 @@ recover_online() {
             STARTING_TICKS=0
             reason="piTrove stayed in starting state too long."
         else
-            return
+            # Unknown or transitional state. Retry on the next scheduled probe.
+            return 0
         fi
     fi
 

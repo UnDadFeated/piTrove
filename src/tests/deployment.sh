@@ -13,13 +13,20 @@ export PATH="$work/bin:$PATH"
 cat > "$work/bin/git" <<'GIT'
 #!/usr/bin/env bash
 if [[ "$*" == 'branch --show-current' ]]; then
-    echo develop
+    case "$CASE" in
+        detached) echo "" ;;
+        custom) echo feature ;;
+        stable-cron) echo main ;;
+        *) echo develop ;;
+    esac
 elif [[ "$*" == 'pull --ff-only origin develop' ]]; then
-    [[ "$CASE" != pull-failure ]]
+    touch "$PITROVE_TEST_WORK/pull-attempted"
+    [[ "$CASE" != pull-failure ]] || exit 1
+    if [[ "$CASE" != cron-current ]]; then touch "$PITROVE_TEST_WORK/pulled"; fi
 elif [[ "$*" == 'diff --quiet' || "$*" == 'diff --cached --quiet' ]]; then
     exit 0
 elif [[ "$*" == 'rev-parse HEAD' ]]; then
-    echo prior-revision
+    if [[ -e "$PITROVE_TEST_WORK/pulled" ]]; then echo next-revision; else echo prior-revision; fi
 elif [[ "$*" == 'reset --keep prior-revision' ]]; then
     touch "$PITROVE_TEST_WORK/git-rolled-back"
 else
@@ -60,7 +67,7 @@ chmod +x "$work"/bin/*
 for scenario in success pull-failure start-failure stale-container; do
     export CASE="$scenario"
     : > "$work/docker"
-    rm -f "$work/rolled-back" "$work/git-rolled-back"
+    rm -f "$work/rolled-back" "$work/git-rolled-back" "$work/pulled" "$work/pull-attempted"
     printf 'test-value\n' > "$work/project/config/config.toml"
     if bash "$update" > "$work/update.log" 2>&1; then
         [[ "$scenario" == success ]]
@@ -80,12 +87,22 @@ done
 [[ "$(stat -c '%a' "$work/project/backups")" == 700 ]]
 
 # Older frame configurations use an unquoted resolution value.
-export CASE=success
+export CASE=cron-current
+rm -f "$work/pulled" "$work/pull-attempted"
 : > "$work/docker"
-printf '[display]\nresolution = 1920,1080\n[updates]\nauto_update = "true" # scheduled\n' > "$work/project/config/config.toml"
+printf '[display]\nresolution = 1920,1080\n[updates]\nauto_update = false\n[updates]\nauto_update = "true" # scheduled\n' > "$work/project/config/config.toml"
 bash "$update" --cron > "$work/update.log"
 grep -qx 'piTrove is up to date' "$work/update.log"
-[[ ! -s "$work/docker" ]]
+[[ ! -s "$work/docker" && -f "$work/pull-attempted" ]]
+rm -f "$work/pull-attempted"
+for scenario in detached custom stable-cron; do
+    export CASE="$scenario"
+    args=()
+    if [[ "$scenario" == stable-cron ]]; then args=(--cron); fi
+    if bash "$update" "${args[@]}" > "$work/update.log" 2>&1; then exit 1; fi
+    grep -q 'Cannot update from' "$work/update.log"
+    [[ ! -e "$work/pull-attempted" && ! -s "$work/docker" ]]
+done
 export CASE=pull-failure
 printf '[updates]\nauto_update = false\n' > "$work/project/config/config.toml"
 bash "$update" --cron

@@ -116,6 +116,10 @@ static void test_http(){
  check(call("/api/chores/tasks/delete_suffix","id=1").status==404,"suffix matched destructive route");
  auto queried=handle_http(store,"POST","/api/chores/tasks/delete",request("id=999","?id=1"),"2026-11-17","UTC");
  check(queried.status==404&&store.snapshot("2026-11-17").chores.size()==1,"query overrode POST body");
+ auto ambiguous=request("id=1");
+ ambiguous.insert(ambiguous.find("Content-Type:"),"Content-Type: application/x-www-form-urlencoded\r\n");
+ check(handle_http(store,"POST","/api/chores/tasks/delete",ambiguous,"2026-11-17","UTC").status==400,
+       "duplicate form content type accepted");
  auto cross=request("id=1");cross.insert(cross.find("Content-Type:"),"Origin: https://another-site.example\r\n");
  check(handle_http(store,"POST","/api/chores/tasks/delete",cross,"2026-11-17","UTC").status==403,"cross-origin form deleted a chore");
  check(state.body.find("\"revision\":1")!=std::string::npos,"HTTP snapshot missing initial revision");
@@ -123,6 +127,11 @@ static void test_http(){
  check(call("/api/chores/tasks/save","id=1&person_id=1&title=NegRev&repeat=daily&all_day=1&revision=-1").status==400,"negative revision was not rejected with 400");
  check(call("/api/chores/tasks/save","id=-5&person_id=1&title=NegId&repeat=daily&all_day=1").status==400,"negative id was not rejected with 400");
  check(call("/api/chores/tasks/save","id=1&person_id=1&title=Feed%20cat%20now&repeat=daily&all_day=1&revision=1").status==200,"matching revision edit failed");
+ check(call("/api/chores/tasks/delete","id=1&revision=1").status==409, "stale delete removed a changed chore");
+ check(call("/api/chores/tasks/delete","id=1&%69d=2").status==400, "duplicate decoded ID accepted");
+ check(call("/api/chores/tasks/complete","id=1&date=2026-11-17&completed=0&revision=1").status==409, "stale completion changed a revised chore");
+ check(store.snapshot("2026-11-17").chores.at(0).completed, "rejected update changed the snapshot");
+ check(call("/api/chores/tasks/complete","id=1&date=2026-11-17&completed=0&revision=2").status==200, "current revision failed");
  auto rev2=handle_http(store,"GET","/api/chores","","2026-11-17","America/Los_Angeles");
  check(rev2.status==200&&rev2.body.find("\"revision\":2")!=std::string::npos,"revision did not increment");
  check(call("/api/chores/tasks/save","id=1&person_id=1&title=Feed%20cat&repeat=daily&all_day=1").status==200,"omitted revision broke legacy client compatibility");

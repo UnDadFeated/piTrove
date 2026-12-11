@@ -56,10 +56,13 @@ HttpResponse handle_http(Store& store,const std::string& method,const std::strin
     }
     if (media_type!="application/x-www-form-urlencoded") return error(415,"Send form-encoded chore fields");
     // Mutations read form bodies only. Query strings cannot override a posted ID/assignee.
-    const auto body_start=raw.find("\r\n\r\n")+4;
-    const std::string body=raw.substr(body_start,parsed.content_length);
-    const std::string form="POST / HTTP/1.1\r\nContent-Length: "+std::to_string(body.size())+"\r\n\r\n"+body;
-    auto field=[&](const char* name){return http_protocol::query_param(form,name).value_or("");};
+    const auto fields = http_protocol::form_fields(std::string_view(raw).substr(
+        required - parsed.content_length, parsed.content_length));
+    if (!fields) return error(400, "Invalid or duplicate chore field");
+    auto field = [&](const char* name) {
+        const auto it = fields->find(name);
+        return it == fields->end() ? std::string{} : it->second;
+    };
     auto id=[&](const char* name,bool optional=false) {
         const auto s=field(name); int64_t value=0;
         if (s.empty() && optional) return int64_t(0);
@@ -68,12 +71,12 @@ HttpResponse handle_http(Store& store,const std::string& method,const std::strin
     };
     if (path=="/api/chores/people/save") return result(store.save_person({id("id",true),field("name"),field("color")}));
     if (path=="/api/chores/people/delete") return result(store.delete_person(id("id")));
-    if (path=="/api/chores/tasks/delete") return result(store.delete_chore(id("id")));
+    if (path=="/api/chores/tasks/delete") return result(store.delete_chore(id("id"), id("revision",true)));
     if (path=="/api/chores/tasks/complete") {
         const auto value=field("completed"); if (value!="1" && value!="0") return error(400,"Choose a valid completion state");
         const auto date=field("date");
         if (!valid_date(date)) return error(400,"Choose a valid occurrence date");
-        return result(store.set_completed(id("id"),date,value=="1",today));
+        return result(store.set_completed(id("id"),date,value=="1",today,id("revision",true)));
     }
     const auto all_day=field("all_day");
     if (all_day!="1" && all_day!="0") return error(400,"Choose all day or a time");

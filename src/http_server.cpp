@@ -1,4 +1,5 @@
 #include "http_server.h"
+#include "file_ops.h"
 #include "http_protocol.h"
 #include "http_transfer.h"
 #include "chores_http.h"
@@ -638,6 +639,19 @@ static bool stream_regular_file(int fd, const std::string& path, std::string_vie
     return remaining == 0;
 }
 
+// Retention only owns files created by the capture endpoint. Other PNGs may
+// have been placed in the directory by the user.
+static bool generated_screenshot(std::string_view name) {
+    if (!name.starts_with("screenshot_") || !name.ends_with(".png")) return false;
+    name.remove_prefix(11);
+    name.remove_suffix(4);
+    if (name.size() < 17 || name[8] != '_' || name[15] != '_') return false;
+    const auto digits = [](std::string_view field) {
+        return field.find_first_not_of("0123456789") == field.npos;
+    };
+    return digits(name.substr(0, 8)) && digits(name.substr(9, 6)) && digits(name.substr(16));
+}
+
 static void handle_screenshot(int fd) {
     std::unique_lock capture(g_capture_request_mtx, std::try_to_lock);
     if (!capture.owns_lock()) {
@@ -692,16 +706,19 @@ static void handle_screenshot(int fd) {
     bool saved = false;
     if (ok && surf) {
         std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surf_guard(surf, SDL_DestroySurface);
-        const std::string tmp_p = shot_path + ".tmp";
-        bool wrote = false;
-        {
+        std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)> png(SDL_IOFromDynamicMem(), SDL_CloseIO);
+        bool encoded = false;
+        if (png) {
             std::lock_guard lock(g_sdl_image_mutex);
-            wrote = IMG_SavePNG(surf_guard.get(), tmp_p.c_str());
+            encoded = IMG_SavePNG_IO(surf_guard.get(), png.get(), false);
         }
-        if (wrote && std::rename(tmp_p.c_str(), shot_path.c_str()) == 0) {
-            saved = true;
-        } else {
-            std::remove(tmp_p.c_str());
+        surf_guard.reset();
+        if (encoded) {
+            const auto size = SDL_GetIOSize(png.get());
+            const auto* bytes = static_cast<const char*>(SDL_GetPointerProperty(
+                SDL_GetIOProperties(png.get()), SDL_PROP_IOSTREAM_DYNAMIC_MEMORY_POINTER, nullptr));
+            if (bytes && size > 0)
+                saved = write_file_atomic(shot_path, std::string_view(bytes, static_cast<size_t>(size)));
         }
     }
 
@@ -714,16 +731,16 @@ static void handle_screenshot(int fd) {
     try {
         std::vector<std::filesystem::directory_entry> entries;
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-            if (std::filesystem::is_regular_file(entry.symlink_status()) &&
-                valid_screenshot_name(entry.path().filename().string())) {
+            if (entry.path() != shot_path && std::filesystem::is_regular_file(entry.symlink_status()) &&
+                generated_screenshot(entry.path().filename().string())) {
                 entries.push_back(entry);
             }
         }
-        if (entries.size() > 50) {
+        if (entries.size() > 49) {
             std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
                 return a.last_write_time() < b.last_write_time();
             });
-            for (size_t i = 0; i < entries.size() - 50; ++i) {
+            for (size_t i = 0; i < entries.size() - 49; ++i) {
                 std::filesystem::remove(entries[i].path(), ec);
             }
         }
@@ -1742,7 +1759,7 @@ static void handle_client(int client_fd, uint32_t peer_ip) {
         }
         else if (matches_route("GET", "/api/screenshot")) {
             // Each call blocks its worker up to 5s and forces a full framebuffer readback
-            // plus PNG encode on the render thread.
+            // on the render thread. The HTTP worker encodes and publishes the PNG.
             if (!is_authorized()) return;
             static std::atomic<int64_t> last_shot_ms{std::numeric_limits<int64_t>::min() / 2};
             if (!try_acquire_cooldown(last_shot_ms, 2000)) {

@@ -229,9 +229,14 @@ bool VideoDecoder::queue_audio_locked(std::span<const int16_t> samples, double p
             samples = samples.subspan(trim);
         }
     }
-    const int frames = static_cast<int>(std::min(samples.size() / audio_channels, static_cast<size_t>(capacity)));
-    if (frames > 0 && SDL_PutAudioStreamData(m_audio_stream, samples.data(), frames * frame_size))
+    // Retain the entire chunk for the next drain if SDL can only accept a prefix.
+    const auto frames = samples.size() / audio_channels;
+    if (frames > static_cast<size_t>(capacity)) return false;
+    if (frames > 0) {
+        if (!SDL_PutAudioStreamData(m_audio_stream, samples.data(), static_cast<int>(frames) * frame_size))
+            return false;
         m_audio_frames_submitted += frames;
+    }
     return true;
 }
 
@@ -247,15 +252,14 @@ void VideoDecoder::push_audio_samples(std::span<const int16_t> samples, double p
 
     const bool anchor_set = m_anchor_set.load(std::memory_order_relaxed);
     const bool syncing = m_av_sync.load(std::memory_order_relaxed) && m_pts_valid.load();
-    if (!anchor_set || syncing) {
-        if (m_audio_prebuffer_samples + samples.size() <= max_audio_frames * audio_channels) {
-            m_audio_prebuffer.push({{samples.begin(), samples.end()}, pts});
-            m_audio_prebuffer_samples += samples.size();
-        }
-        if (anchor_set) submit_ready_audio_locked(syncing);
-    } else {
-        submit_ready_audio_locked(false);
-        queue_audio_locked(samples, pts, false);
+    if (anchor_set) {
+        submit_ready_audio_locked(syncing);
+        if (!syncing && m_audio_prebuffer.empty() && queue_audio_locked(samples, pts, false)) return;
+    }
+    if (m_audio_prebuffer_samples + samples.size() <= max_audio_frames * audio_channels) {
+        m_audio_prebuffer.push({{samples.begin(), samples.end()}, pts});
+        m_audio_prebuffer_samples += samples.size();
+        if (anchor_set && syncing) submit_ready_audio_locked(true);
     }
 }
 

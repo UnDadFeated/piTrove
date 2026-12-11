@@ -18,7 +18,7 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     container:
-      image: debian:trixie@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6
+      image: debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -55,7 +55,9 @@ jobs:
 
       - name: Validate deployment scripts
         run: |
-          bash -n install.sh scripts/update.sh scripts/healthcheck.sh scripts/sbom.sh scripts/license_check.sh src/watchdog/pitrove-watchdog.sh chores-app/build.sh
+          for script in install.sh scripts/*.sh src/watchdog/*.sh src/tests/*.sh; do
+            bash -n "$script"
+          done
           shellcheck --severity=error install.sh scripts/healthcheck.sh scripts/update.sh scripts/sbom.sh scripts/license_check.sh src/watchdog/pitrove-watchdog.sh src/tests/watchdog.sh src/tests/deployment.sh
           bash scripts/license_check.sh
           python3 src/tests/config_merge.py

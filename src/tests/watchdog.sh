@@ -51,6 +51,38 @@ if restart_application; then
     exit 1
 fi
 
+# Missing probe output under I/O pressure is inconclusive. Only confirmed
+# inactive or failed units should recover when Docker cannot report a state.
+(
+    status=
+    LAST_RECOVERY=-1
+    restart_count=0
+    systemctl() {
+        case "$1" in
+            show) printf '%s\n' "$unit_state"; return "$probe_status" ;;
+            reset-failed) return 0 ;;
+            restart) ((restart_count+=1)) ;;
+            *) return 1 ;;
+        esac
+    }
+    for probe_status in 1 124 137; do
+        unit_state=inactive
+        recover_online
+        [[ "$restart_count" == 0 ]]
+    done
+    probe_status=0
+    for unit_state in "" active activating deactivating reloading; do
+        recover_online
+        [[ "$restart_count" == 0 ]]
+    done
+    for unit_state in inactive failed; do
+        LAST_RECOVERY=-1
+        restart_count=0
+        recover_online
+        [[ "$restart_count" == 1 ]]
+    done
+)
+
 # A forced refresh is scoped to exactly the configured fstab target.
 unset -f refresh_nas_mount container_bind_is_stale
 source "$1"
@@ -73,6 +105,18 @@ for exec_status in 0 1 2 124 137; do
 done
 exec_status=3
 container_bind_is_stale
+
+# Only an exact fstab match makes an ordinary local media directory a managed mount.
+MEDIA_IS_MOUNT=auto
+CIFS_MOUNT=/media/local-photos
+findmnt() { [[ "$*" == "--fstab --target $CIFS_MOUNT" ]]; }
+mountpoint() { return 1; }
+if is_network_mount; then
+    echo "local directory was mistaken for its parent mount" >&2
+    exit 1
+fi
+findmnt() { [[ "$*" == "--fstab --mountpoint $CIFS_MOUNT" ]]; }
+is_network_mount
 
 # Quoted values in wdog.conf must be cleanly unquoted (regression: bash =~ literal quotes).
 tmp_wdog=$(mktemp)

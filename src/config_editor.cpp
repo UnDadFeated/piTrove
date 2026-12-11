@@ -192,17 +192,9 @@ Result handle(Config& config,const std::string& method,const std::string& raw,co
     if(media_type!="application/x-www-form-urlencoded")return error(415,"Send form-encoded configuration changes.");
     if (!http_protocol::controller_origin_allowed(request))
         return error(403, "Open the configuration from your piTrove controller to save changes.");
-    std::string_view body(raw.data()+raw.find("\r\n\r\n")+4,request.content_length);std::map<std::string,std::string> fields;
-    // Decode each posted pair separately; query parameters never override posted values.
-    while(!body.empty()){
-      const auto end=body.find('&');const auto pair=body.substr(0,end);const auto eq=pair.find('=');
-      if(eq==pair.npos)return error(400,"Invalid configuration form.");
-      const auto id = http_protocol::decode_form(pair.substr(0, eq));
-      const auto value = http_protocol::decode_form(pair.substr(eq + 1));
-      if(!fields.emplace(id,value).second)return error(400,"Duplicate configuration option: "+id);
-      if(end==body.npos)break;
-      body.remove_prefix(end+1);
-    }
-    return apply(config,fields,path);
+    const auto fields = http_protocol::form_fields(std::string_view(raw).substr(
+        required - request.content_length, request.content_length));
+    if (!fields) return error(400, "Invalid or duplicate configuration field.");
+    return apply(config, *fields, path);
 }
 } // namespace config_editor

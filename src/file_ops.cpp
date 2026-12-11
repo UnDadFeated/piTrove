@@ -109,7 +109,7 @@ bool move_without_replace(const std::filesystem::path& source,
     return result == 0;
 }
 
-bool write_file_atomic(const std::string& path, const std::string& contents) {
+bool write_file_atomic(const std::string& path, std::string_view contents) {
     std::string pattern = path + ".tmp.XXXXXX";
     std::vector<char> name(pattern.begin(), pattern.end());
     name.push_back('\0');

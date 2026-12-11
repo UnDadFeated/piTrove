@@ -34,8 +34,8 @@ public:
     Result save_person(Person person);
     Result delete_person(int64_t id);
     Result save_chore(Chore chore, int64_t expected_revision = 0);
-    Result delete_chore(int64_t id);
-    Result set_completed(int64_t id, const std::string& date, bool completed, std::string_view today = {});
+    Result delete_chore(int64_t id, int64_t expected_revision = 0);
+    Result set_completed(int64_t id, const std::string& date, bool completed, std::string_view today = {}, int64_t expected_revision = 0);
 private:
     mutable std::mutex mutex, cached_mutex;
     std::atomic<bool> available{false};

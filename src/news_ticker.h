@@ -64,10 +64,11 @@ private:
     struct FeedState {
         std::string url;
         time_t modified = 0;
-        std::chrono::steady_clock::time_point retry_after{};
-        int backoff_seconds = 30;
     };
     FeedState m_local_feed, m_global_feed;
+    // Only the active refresh accesses this provider-wide rate limit.
+    std::chrono::steady_clock::time_point m_news_retry_after{};
+    int m_backoff_seconds = 1800;
     std::vector<std::string> m_feed_blacklist;
     std::string m_feed_timezone;
     std::string m_geocode_zip;

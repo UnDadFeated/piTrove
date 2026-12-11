@@ -15,6 +15,10 @@ build-test/
 /screenshots/
 /android/
 /chores-app/
+/chores.apk
+.env
+*.env
+*.cred
 /subtitles/
 src/build/
 **/__pycache__/

@@ -44,7 +44,7 @@ Result parse(std::string_view raw, Request& request, size_t& required) {
         value = start == value.npos ? std::string_view{} : value.substr(start);
         if (!value.empty()) value = value.substr(0, value.find_last_not_of(" \t") + 1);
         for (unsigned char c : value) if ((c < 0x20 && c != '\t') || c == 0x7f) return Result::bad_request;
-        if (parsed.headers.contains(name) && (name == "content-length" || name == "authorization" || name == "host" ||
+        if (parsed.headers.contains(name) && (name == "content-length" || name == "content-type" || name == "authorization" || name == "host" ||
             name == "origin" || name == "referer" || name == "sec-fetch-site")) return Result::bad_request;
         parsed.headers.emplace(std::move(name), value);
         pos = end + 2;
@@ -197,6 +197,20 @@ static std::string decode_pct_impl(std::string_view value, bool plus_as_space) {
 }
 std::string decode_form(std::string_view value) {
     return decode_pct_impl(value, true);
+}
+std::optional<std::map<std::string, std::string>> form_fields(std::string_view body) {
+    std::map<std::string, std::string> fields;
+    while (!body.empty()) {
+        const auto end = body.find('&');
+        const auto pair = body.substr(0, end);
+        const auto eq = pair.find('=');
+        if (eq == pair.npos || !eq) return std::nullopt;
+        if (!fields.emplace(decode_form(pair.substr(0, eq)), decode_form(pair.substr(eq + 1))).second)
+            return std::nullopt;
+        if (end == body.npos) break;
+        body.remove_prefix(end + 1);
+    }
+    return fields;
 }
 std::string decode_percent(std::string_view value) {
     return decode_pct_impl(value, false);

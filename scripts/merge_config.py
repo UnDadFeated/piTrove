@@ -135,17 +135,25 @@ def merge_configs(template_path, user_path, output_path, overrides=None):
                         index = end
                 index += 1
             if not is_new_section:
-                for line in defaults:
+                index = 0
+                while index < len(defaults):
+                    line = defaults[index]
                     match = SETTING.match(line)
-                    if not match or match[1] in found:
+                    if not match:
+                        index += 1
                         continue
+                    end = _span_end(defaults, index)
+                    setting = "".join(defaults[index:end + 1])
+                    index = end + 1
                     key = match[1]
+                    if key in found:
+                        continue
                     found.add(key)
                     if key in values:
-                        line = f"{key} = {values[key]}\n"
+                        setting = f"{key} = {values[key]}\n"
                     elif section == "brightness" and key in legacy_brightness:
-                        line = f"{key} = {legacy_brightness[key]}\n"
-                    _insert_before_trailing_blanks(lines, line)
+                        setting = f"{key} = {legacy_brightness[key]}\n"
+                    _insert_before_trailing_blanks(lines, setting)
             for key, value in values.items():
                 if key not in found:
                     _insert_before_trailing_blanks(lines, f"{key} = {value}\n")

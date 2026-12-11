@@ -26,7 +26,7 @@ try:
     config = Path("config/config.toml").read_text(encoding="utf-8")
 except FileNotFoundError:
     config = ""
-updates = split_sections(config).get("updates", ())
+updates = split_sections(config, allow_repeated=True).get("updates", ())
 enabled = False
 for line in updates:
     key = SETTING.match(line)
@@ -40,8 +40,11 @@ CONFIG
 fi
 
 branch="$(git branch --show-current)"
-if [[ -z "$branch" ]]; then
-  branch="develop"
+# Automated updates follow develop only. A manual stable installation can
+# update its own main checkout, but never switch branches implicitly.
+if [[ "$branch" != develop && ( "$branch" != main || "${1:-}" == --cron ) ]]; then
+  echo "Cannot update from a detached HEAD, a custom branch, or a non-develop cron checkout." >&2
+  exit 1
 fi
 if ! git diff --quiet || ! git diff --cached --quiet; then
   echo "Commit or set aside local changes before updating" >&2
@@ -116,7 +119,9 @@ rollback() {
     echo "Could not stop the service for a safe rollback" >&2
     exit "$prior_status"
   fi
-  git reset --keep "$previous_revision" || echo "Could not restore the previous Git revision" >&2
+  if [[ "$(git rev-parse HEAD)" != "$previous_revision" ]]; then
+    git reset --keep "$previous_revision" || echo "Could not restore the previous Git revision" >&2
+  fi
   if [[ "$config_ready" == true ]]; then
     for name in config.toml secrets.toml; do
       if [[ -f "$config_backup/$name" ]]; then
@@ -163,8 +168,8 @@ if [[ -z "$media_dir" && -f .env ]]; then
   media_dir="$(awk -F= '$1=="MEDIA_DIR"{print substr($0, index($0,"=")+1); exit}' .env | tr -d "\"'" || true)"
 fi
 if [[ -n "$media_dir" ]]; then
-  if [[ "$media_dir" == /mnt/nas ]] || { command -v findmnt >/dev/null 2>&1 && findmnt --fstab --target "$media_dir" >/dev/null 2>&1; }; then
-    mountpoint -q "$media_dir"
+  if [[ "$media_dir" == /mnt/nas ]] || { command -v findmnt >/dev/null 2>&1 && findmnt --fstab --mountpoint "$media_dir" >/dev/null 2>&1; }; then
+    timeout -k 1 5 mountpoint -q "$media_dir"
   fi
   timeout -k 2 8 ls -U -- "$media_dir" >/dev/null
 fi
